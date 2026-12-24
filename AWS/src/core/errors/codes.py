@@ -24,6 +24,9 @@ class ErrorCode(StrEnum):
       Slack       — Web API error map (src/entry/slack/const.py)
       Lingxing    — ERP token expiry codes (src/mcp/servers/erp/lingxing/client.py)
       Sellersprite — auth codes (src/mcp/servers/market/sellersprite/client.py)
+      SP-API      — developer-docs.amazon.com/sp-api/docs/authorization-errors
+                    developer-docs.amazon.com/sp-api/docs/lwa-credentials-faq (expired secret)
+      LWA token   — developer.amazon.com/docs/login-with-amazon/authorization-code-grant.html
     """
 
     # ── Auth / Token ──────────────────────────────────────────────────────────
@@ -35,6 +38,7 @@ class ErrorCode(StrEnum):
     AUTH_REQUIRED = "auth.required"  # interactive re-auth needed (QR, SMS)
     AUTH_IP_BLOCKED = "auth.ip_blocked"  # Sellersprite ERR_GLOBAL_403; HTTP 403 (generic)
     AUTH_FAILED = "auth.failed"  # wrong credentials, permanent (DeepSeek 401; Gemini 403)
+    AUTH_SECRET_EXPIRED = "auth.secret_expired"  # SP-API 403: LWA client secret not rotated
 
     # ── Billing ───────────────────────────────────────────────────────────────
     BILLING_INSUFFICIENT = (
@@ -100,10 +104,18 @@ _HTTP_STATUS_MAP: dict[int, ErrorCode] = {
 # Gemini Exchange (crypto) reuses HTTP codes in non-standard ways:
 #   406 → Insufficient Funds  (standard 406 = "Not Acceptable")
 #   403 → Missing API key role (standard 403 = IP/access block; here it's a key permission issue)
+#
+# Amazon SP-API returns 403 "Unauthorized — Access to requested resource is denied." for
+# authorization problems (inactive or wrong-account authorization, missing role, deactivated
+# developer access, expired client secret) — never an IP block. Sub-variants are refined
+# from errors[0].details via _API_MESSAGE_MAP["sp_api"].
 _PROVIDER_HTTP_OVERRIDES: dict[str, dict[int, ErrorCode]] = {
     "gemini_exchange": {
         403: ErrorCode.AUTH_FAILED,  # API key missing required role — fix the key, not a block
         406: ErrorCode.BILLING_INSUFFICIENT,  # Insufficient Funds — non-standard reuse of 406
+    },
+    "sp_api": {
+        403: ErrorCode.AUTH_FAILED,  # access denied — fix authorization / credentials
     },
 }
 
@@ -149,6 +161,13 @@ _API_CODE_MAP: dict[str, dict[int | str, ErrorCode]] = {
         # HTTP 200 with JSON body {"code": "425"} — duplicate report creation
         "425": ErrorCode.DUPLICATE_REQUEST,
     },
+    "sp_api": {
+        # LWA token endpoint "error" values during SP-API token refresh
+        # (src/mcp/servers/amazon/sp_api/auth.py)
+        "invalid_client": ErrorCode.AUTH_FAILED,  # wrong or expired client ID / secret
+        "invalid_grant": ErrorCode.AUTH_FAILED,  # refresh token invalid, revoked or for another app
+        "unauthorized_client": ErrorCode.AUTH_FAILED,  # client not allowed to use this grant
+    },
 }
 
 # ── Provider response message → canonical code ────────────────────────────────
@@ -180,6 +199,11 @@ _API_MESSAGE_MAP: dict[str, list[tuple[str, ErrorCode]]] = {
         ("missing private api key", ErrorCode.AUTH_TOKEN_EXPIRED),  # auth header absent
         ("invalid signature", ErrorCode.AUTH_TOKEN_EXPIRED),  # HMAC mismatch
     ],
+    "sp_api": [
+        # 403 sub-variant: errors[0].details when the LWA client secret has expired
+        # (LWA Credentials FAQ). Other 403s keep AUTH_FAILED from the HTTP override.
+        ("secret token you provided has expired", ErrorCode.AUTH_SECRET_EXPIRED),
+    ],
 }
 
 # ── Retry semantics ───────────────────────────────────────────────────────────
@@ -192,6 +216,7 @@ _RETRYABLE: frozenset[ErrorCode] = frozenset(
         # NOT retryable (require human action or config fix):
         # AUTH_SCOPE_MISSING / AUTH_SCOPE_INVALID — missing header or wrong profile ID
         # AUTH_FAILED        — wrong API key or wrong role
+        # AUTH_SECRET_EXPIRED — rotate the LWA client secret first
         # BILLING_INSUFFICIENT — add funds first
         # INVALID_HEADER     — fix Accept / Content-Type header in code
     }
@@ -205,6 +230,7 @@ _AUTH_ERRORS: frozenset[ErrorCode] = frozenset(
         ErrorCode.AUTH_REQUIRED,
         ErrorCode.AUTH_IP_BLOCKED,
         ErrorCode.AUTH_FAILED,
+        ErrorCode.AUTH_SECRET_EXPIRED,
     }
 )
 
@@ -230,7 +256,8 @@ def classify_http(status: int, provider: str = "") -> ErrorCode:
 
     Falls back to SERVER_ERROR for any unmapped 5xx, UNKNOWN otherwise.
     Call classify_response_message() afterwards to refine 401 sub-variants
-    for amazon_ads, deepseek, gemini_exchange, and lingxing.
+    for amazon_ads, deepseek, gemini_exchange, and lingxing, and 403
+    sub-variants for sp_api.
     """
     if provider:
         override = _PROVIDER_HTTP_OVERRIDES.get(provider, {}).get(status)
