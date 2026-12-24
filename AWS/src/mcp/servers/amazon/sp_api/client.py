@@ -17,6 +17,7 @@ from src.core.errors import (
     RetryableError,
     ScraperError,
     classify_http,
+    classify_response_message,
     is_retryable,
 )
 from src.core.utils.decorators import exponential_backoff
@@ -71,15 +72,17 @@ class SPAPIClient:
         except RetryableError:
             raise
         except requests.HTTPError as e:
-            status = e.response.status_code if e.response is not None else None
+            code, details = _classify_sp_error(e.response)
+            status = details.get("http_status")
             logger.error(
-                f"SP-API POST {path} → HTTP {status}: "
+                f"SP-API POST {path} → HTTP {status} [{code}] rid={details.get('request_id')}: "
                 f"{e.response.text[:400] if e.response is not None else e}"
             )
             raise ScraperError(
-                f"SP-API POST {path} failed: HTTP {status}",
-                code=classify_http(status or 0, "sp_api"),
+                f"SP-API POST {path} failed: HTTP {status}", details=details, code=code
             ) from e
+        except ScraperError:
+            raise  # e.g. token refresh failure from _headers() — keep its code
         except Exception as e:
             logger.error(f"SP-API POST {path} failed: {e}")
             raise ScraperError(f"SP-API POST {path} failed: {e}") from e
@@ -104,15 +107,17 @@ class SPAPIClient:
         except RetryableError:
             raise
         except requests.HTTPError as e:
-            status = e.response.status_code if e.response is not None else None
+            code, details = _classify_sp_error(e.response)
+            status = details.get("http_status")
             logger.error(
-                f"SP-API GET {path} → HTTP {status}: "
+                f"SP-API GET {path} → HTTP {status} [{code}] rid={details.get('request_id')}: "
                 f"{e.response.text[:400] if e.response is not None else e}"
             )
             raise ScraperError(
-                f"SP-API GET {path} failed: HTTP {status}",
-                code=classify_http(status or 0, "sp_api"),
+                f"SP-API GET {path} failed: HTTP {status}", details=details, code=code
             ) from e
+        except ScraperError:
+            raise  # e.g. token refresh failure from _headers() — keep its code
         except Exception as e:
             logger.error(f"SP-API GET {path} failed: {e}")
             raise ScraperError(f"SP-API GET {path} failed: {e}") from e
@@ -140,10 +145,20 @@ class SPAPIClient:
                 http_status=429,
                 code=classify_http(429, "sp_api"),
             )
-        code = classify_http(resp.status_code)
+        code = classify_http(resp.status_code, "sp_api")
         if not resp.ok and is_retryable(code):
             raise RetryableError(resp.text[:200], code=code)
-        resp.raise_for_status()
+        if not resp.ok:
+            code, details = _classify_sp_error(resp)
+            logger.error(
+                f"SP-API getInventorySummaries → HTTP {resp.status_code} [{code}] "
+                f"rid={details['request_id']}: {resp.text[:400]}"
+            )
+            raise ScraperError(
+                f"SP-API getInventorySummaries failed: HTTP {resp.status_code}",
+                details=details,
+                code=code,
+            )
         return resp.json()
 
     async def get_inventory(
@@ -220,8 +235,14 @@ class SPAPIClient:
         if not resp.ok:
             if is_retryable(code):
                 raise RetryableError(resp.text[:200], code=code)
-            logger.error(f"SP-API createReport failed {resp.status_code}: {resp.text[:400]}")
-            resp.raise_for_status()
+            code, details = _classify_sp_error(resp)
+            logger.error(
+                f"SP-API createReport failed {resp.status_code} [{code}] "
+                f"rid={details['request_id']}: {resp.text[:400]}"
+            )
+            raise ScraperError(
+                f"SP-API createReport failed: HTTP {resp.status_code}", details=details, code=code
+            )
         report_id = resp.json().get("reportId")
         if not report_id:
             raise ExtractorError(f"No reportId in createReport response: {resp.text[:200]}")
@@ -319,7 +340,17 @@ class SPAPIClient:
                 await asyncio.sleep(self._REPORT_POLL_INTERVAL)
                 continue
 
-            resp.raise_for_status()
+            if not resp.ok:
+                code, details = _classify_sp_error(resp)
+                logger.error(
+                    f"SP-API getReport {report_id} → HTTP {resp.status_code} [{code}] "
+                    f"rid={details['request_id']}: {resp.text[:400]}"
+                )
+                raise ScraperError(
+                    f"SP-API getReport {report_id} failed: HTTP {resp.status_code}",
+                    details=details,
+                    code=code,
+                )
             data = resp.json()
             status = data.get("processingStatus")
             logger.debug(f"SP report {report_id} status: {status} (attempt {attempt + 1})")
@@ -659,6 +690,39 @@ class SPAPIClient:
         path = f"/listings/2021-08-01/items/{resolved_seller}/{sku}"
         data = await asyncio.to_thread(self._get, path, params)
         return _parse_listings_item(data)
+
+
+# ── error classification ───────────────────────────────────────────────────
+
+
+def _classify_sp_error(resp: requests.Response | None) -> tuple[ErrorCode, dict[str, Any]]:
+    """Classify a failed SP-API response (DEV_GUIDE §6.3); the mappings live in codes.py.
+
+    Maps the HTTP status with the "sp_api" provider (403 → AUTH_FAILED), then refines a
+    403 from errors[0].details (expired LWA client secret → AUTH_SECRET_EXPIRED).
+    Returns the code plus technical context (status, request ID, SP-API error fields)
+    for the exception's ``details`` and the logs — never user-facing text.
+    """
+    if resp is None:
+        return ErrorCode.UNKNOWN, {"provider": "sp_api"}
+    try:
+        errors = resp.json().get("errors") or [{}]
+        err = errors[0] if isinstance(errors[0], dict) else {}
+    except (ValueError, AttributeError):  # non-JSON body (HTML 400, gateway 5xx)
+        err = {}
+    code = classify_http(resp.status_code, "sp_api")
+    if code == ErrorCode.AUTH_FAILED:
+        refined = classify_response_message(str(err.get("details") or ""), "sp_api")
+        if refined != ErrorCode.UNKNOWN:
+            code = refined
+    return code, {
+        "provider": "sp_api",
+        "http_status": resp.status_code,
+        "request_id": resp.headers.get("x-amzn-RequestId"),
+        "api_code": err.get("code"),
+        "api_message": err.get("message"),
+        "api_details": err.get("details"),
+    }
 
 
 # ── parsers ────────────────────────────────────────────────────────────────

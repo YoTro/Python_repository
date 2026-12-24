@@ -6,7 +6,13 @@ from datetime import datetime, timedelta
 
 import requests
 
-from src.core.errors import ConfigError, ErrorCode, ScraperError
+from src.core.errors import (
+    ConfigError,
+    ErrorCode,
+    ScraperError,
+    classify_api_code,
+    classify_http,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +118,45 @@ class SPAPIAuth:
                 "expiry": datetime.now() + timedelta(seconds=expires_in - 300),
             }
             return token
+        except requests.HTTPError as e:
+            # LWA rejected the request: classify from HTTP status, then refine from the
+            # body's "error" value (invalid_client / invalid_grant → AUTH_FAILED).
+            status = e.response.status_code if e.response is not None else 0
+            try:
+                body = e.response.json() if e.response is not None else {}
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            lwa_error = str(body.get("error", ""))
+            code = classify_http(status, "sp_api")
+            refined = classify_api_code(lwa_error, "sp_api")
+            if refined != ErrorCode.UNKNOWN:
+                code = refined
+            logger.error(
+                f"SP-API token refresh failed for store {self.store_id}: HTTP {status} [{code}] "
+                f"lwa_error={lwa_error!r} {body.get('error_description', '')}"
+            )
+            raise ScraperError(
+                f"SP-API token refresh failed for store '{self.store_id}': HTTP {status}",
+                details={
+                    "provider": "sp_api",
+                    "http_status": status,
+                    "lwa_error": lwa_error,
+                    "lwa_error_description": body.get("error_description"),
+                },
+                code=code,
+            ) from e
+        except (requests.ConnectionError, requests.Timeout) as e:
+            # Network-level failure (DNS, TLS reset, timeout) — not a credential problem.
+            logger.error(f"SP-API token refresh failed for store {self.store_id}: {e}")
+            raise ScraperError(
+                f"SP-API token refresh failed for store '{self.store_id}': {e}",
+                code=ErrorCode.TIMEOUT,
+            ) from e
         except Exception as e:
             logger.error(f"SP-API token refresh failed: {e}")
             raise ScraperError(
                 f"SP-API token refresh failed for store '{self.store_id}': {e}",
-                code=ErrorCode.AUTH_TOKEN_EXPIRED,
+                code=ErrorCode.UNKNOWN,
             ) from e

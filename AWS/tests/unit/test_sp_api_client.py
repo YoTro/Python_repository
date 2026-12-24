@@ -3,12 +3,26 @@ Unit tests for SP-API auth and client (no real credentials needed).
 Tests parse helpers and auth logic with mocked HTTP.
 """
 
+import json
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+
+def _sp_response(status: int, body: dict, headers: dict | None = None) -> requests.Response:
+    """Real requests.Response so raise_for_status() / json() behave as in production."""
+    resp = requests.Response()
+    resp.status_code = status
+    resp._content = json.dumps(body).encode()
+    resp.headers.update({"Content-Type": "application/json", **(headers or {})})
+    resp.url = "https://sellingpartnerapi-na.amazon.com/test"
+    resp.reason = "test"
+    return resp
 
 
 class TestSPAPIAuth(unittest.TestCase):
@@ -64,6 +78,45 @@ class TestSPAPIAuth(unittest.TestCase):
         self.assertEqual(token1, "tok123")
         self.assertEqual(token2, "tok123")
         mock_post.assert_called_once()  # second call hits cache
+
+    # ── LWA failure classification ────────────────────────────────────────
+
+    def _refresh_failure(self, **post_kwargs):
+        from src.core.errors.exceptions import ScraperError
+
+        auth = self._make_auth("US")
+        auth._token_cache.pop("US", None)  # force a real refresh
+        with patch("requests.post", **post_kwargs):
+            with self.assertRaises(ScraperError) as ctx:
+                auth.get_access_token()
+        return ctx.exception
+
+    def test_lwa_invalid_client_is_auth_failed(self):
+        from src.core.errors import ErrorCode
+
+        err = self._refresh_failure(
+            return_value=_sp_response(
+                401,
+                {"error": "invalid_client", "error_description": "Client authentication failed"},
+            )
+        )
+        self.assertEqual(err.code, ErrorCode.AUTH_FAILED)
+        self.assertEqual(err.details["lwa_error"], "invalid_client")
+        self.assertEqual(err.details["http_status"], 401)
+
+    def test_lwa_invalid_grant_is_auth_failed(self):
+        from src.core.errors import ErrorCode
+
+        err = self._refresh_failure(return_value=_sp_response(400, {"error": "invalid_grant"}))
+        self.assertEqual(err.code, ErrorCode.AUTH_FAILED)
+
+    def test_lwa_network_error_is_timeout(self):
+        from src.core.errors import ErrorCode
+
+        err = self._refresh_failure(
+            side_effect=requests.ConnectionError("Connection reset by peer")
+        )
+        self.assertEqual(err.code, ErrorCode.TIMEOUT)
 
 
 class TestSPAPIClientParsers(unittest.TestCase):
@@ -242,6 +295,159 @@ class TestGetOrderMetrics(unittest.IsolatedAsyncioTestCase):
         metrics = [{"unitCount": 0}]
         total_units = sum(m.get("unitCount", 0) for m in metrics)
         self.assertFalse(total_units > 0)
+
+
+class TestSPAPIErrorCodeMapping(unittest.TestCase):
+    """sp_api entries in src/core/errors/codes.py."""
+
+    def test_403_is_auth_failed_not_ip_blocked(self):
+        from src.core.errors import ErrorCode, classify_http
+
+        self.assertEqual(classify_http(403, "sp_api"), ErrorCode.AUTH_FAILED)
+
+    def test_expired_secret_details(self):
+        from src.core.errors import ErrorCode, classify_response_message
+
+        self.assertEqual(
+            classify_response_message("The LWA secret token you provided has expired.", "sp_api"),
+            ErrorCode.AUTH_SECRET_EXPIRED,
+        )
+
+    def test_lwa_error_values(self):
+        from src.core.errors import ErrorCode, classify_api_code
+
+        for lwa_error in ("invalid_client", "invalid_grant", "unauthorized_client"):
+            self.assertEqual(classify_api_code(lwa_error, "sp_api"), ErrorCode.AUTH_FAILED)
+
+    def test_secret_expired_is_auth_error_not_retryable(self):
+        from src.core.errors import ErrorCode
+        from src.core.errors.codes import is_auth_error, is_retryable
+
+        self.assertTrue(is_auth_error(ErrorCode.AUTH_SECRET_EXPIRED))
+        self.assertFalse(is_retryable(ErrorCode.AUTH_SECRET_EXPIRED))
+
+
+class TestSPAPIErrorClassification(unittest.IsolatedAsyncioTestCase):
+    """Failed SP-API calls raise ScraperError with the canonical code and technical details."""
+
+    _SECRET_EXPIRED = {
+        "errors": [
+            {
+                "code": "Unauthorized",
+                "message": "Access to requested resource is denied.",
+                "details": "The LWA secret token you provided has expired.",
+            }
+        ]
+    }
+    _DENIED = {
+        "errors": [
+            {
+                "code": "Unauthorized",
+                "message": "Access to requested resource is denied.",
+                "details": "",
+            }
+        ]
+    }
+
+    def setUp(self):
+        # Keep the shared token buckets out of these tests (createReport allows ~1 call/min).
+        self._rl = patch.multiple(
+            "src.mcp.servers.amazon.sp_api.client.RateLimiter",
+            acquire_source=MagicMock(),
+            async_acquire_source=AsyncMock(),
+        )
+        self._rl.start()
+        self.addCleanup(self._rl.stop)
+
+    def _make_client(self):
+        env = {
+            "AMAZON_SP_API_CLIENT_ID": "c",
+            "AMAZON_SP_API_CLIENT_SECRET": "s",
+            "AMAZON_SP_API_REFRESH_TOKEN_US": "r",
+        }
+        with patch.dict(os.environ, env):
+            from src.mcp.servers.amazon.sp_api.client import SPAPIClient
+
+            return SPAPIClient(store_id="US")
+
+    def _mock_auth(self):
+        return patch(
+            "src.mcp.servers.amazon.sp_api.client.SPAPIAuth.get_access_token",
+            return_value="fake_token",
+        )
+
+    def test_get_403_expired_secret(self):
+        from src.core.errors import ErrorCode
+        from src.core.errors.exceptions import ScraperError
+
+        resp = _sp_response(403, self._SECRET_EXPIRED, {"x-amzn-RequestId": "rid-1"})
+        with self._mock_auth(), patch("requests.get", return_value=resp):
+            client = self._make_client()
+            with self.assertRaises(ScraperError) as ctx:
+                client._get("/finances/v0/financialEvents")
+        self.assertEqual(ctx.exception.code, ErrorCode.AUTH_SECRET_EXPIRED)
+        self.assertEqual(ctx.exception.details["request_id"], "rid-1")
+        self.assertEqual(ctx.exception.details["http_status"], 403)
+
+    def test_get_403_denied_is_auth_failed(self):
+        from src.core.errors import ErrorCode
+        from src.core.errors.exceptions import ScraperError
+
+        resp = _sp_response(403, self._DENIED, {"x-amzn-RequestId": "rid-2"})
+        with self._mock_auth(), patch("requests.get", return_value=resp):
+            client = self._make_client()
+            with self.assertRaises(ScraperError) as ctx:
+                client._get("/sellers/v1/marketplaceParticipations")
+        self.assertEqual(ctx.exception.code, ErrorCode.AUTH_FAILED)
+        self.assertEqual(ctx.exception.details["api_code"], "Unauthorized")
+
+    def test_get_keeps_token_refresh_code(self):
+        """A token-refresh failure raised inside _get() must not lose its code."""
+        from src.core.errors import ErrorCode
+        from src.core.errors.exceptions import ScraperError
+
+        refresh_err = ScraperError("token refresh failed", code=ErrorCode.TIMEOUT)
+        with patch(
+            "src.mcp.servers.amazon.sp_api.client.SPAPIAuth.get_access_token",
+            side_effect=refresh_err,
+        ):
+            client = self._make_client()
+            with self.assertRaises(ScraperError) as ctx:
+                client._get("/sellers/v1/marketplaceParticipations")
+        self.assertIs(ctx.exception, refresh_err)
+
+    async def test_create_report_403_raises_scraper_error(self):
+        from src.core.errors import ErrorCode
+        from src.core.errors.exceptions import ScraperError
+
+        resp = _sp_response(403, self._DENIED)
+        with self._mock_auth(), patch("requests.post", return_value=resp):
+            client = self._make_client()
+            with self.assertRaises(ScraperError) as ctx:
+                await client._create_sp_report({"reportType": "GET_SALES_AND_TRAFFIC_REPORT"})
+        self.assertEqual(ctx.exception.code, ErrorCode.AUTH_FAILED)
+
+    async def test_poll_report_403_raises_scraper_error(self):
+        from src.core.errors import ErrorCode
+        from src.core.errors.exceptions import ScraperError
+
+        resp = _sp_response(403, self._SECRET_EXPIRED)
+        with self._mock_auth(), patch("requests.get", return_value=resp):
+            client = self._make_client()
+            with self.assertRaises(ScraperError) as ctx:
+                await client._poll_sp_report("12345")
+        self.assertEqual(ctx.exception.code, ErrorCode.AUTH_SECRET_EXPIRED)
+
+    async def test_inventory_page_403_raises_scraper_error(self):
+        from src.core.errors import ErrorCode
+        from src.core.errors.exceptions import ScraperError
+
+        resp = _sp_response(403, self._DENIED)
+        with self._mock_auth(), patch("requests.get", return_value=resp):
+            client = self._make_client()
+            with self.assertRaises(ScraperError) as ctx:
+                await client._fetch_inventory_page({"marketplaceIds": "ATVPDKIKX0DER"})
+        self.assertEqual(ctx.exception.code, ErrorCode.AUTH_FAILED)
 
 
 if __name__ == "__main__":
