@@ -318,9 +318,9 @@ def _store_tz(ctx: WorkflowContext) -> ZoneInfo:
     l2_parts_fn=lambda ctx: ("campaigns",),
 )
 async def _ensure_campaigns(ctx: WorkflowContext) -> list[dict]:
-    campaigns = await _ads_client(ctx).list_campaigns(
-        states=["ENABLED", "PAUSED"], max_results=2000
-    )
+    # No cap: matching ASINs to campaigns needs every enabled/paused campaign
+    # (one account had 2,849, which a 2,000 cap silently truncated).
+    campaigns = await _ads_client(ctx).list_campaigns(states=["ENABLED", "PAUSED"])
     logger.info(f"Fetched {len(campaigns)} campaigns from Ads API")
     return campaigns
 
@@ -597,7 +597,8 @@ async def _ensure_non_sp_orders(ctx: WorkflowContext, asin: str) -> dict:
 async def _ensure_change_history(ctx: WorkflowContext, campaign_ids: list[str]) -> list[dict]:
     """Fetch change history for the given campaigns, scoped to the lookback + attribution tail.
 
-    Uses campaign-batched mode (parents=[{campaignId}]) when campaign_ids is provided —
+    Uses campaign-batched mode (CAMPAIGN events by eventTypeIds, child entities by
+    parents=[{campaignId}]) when campaign_ids is provided —
     this is both more targeted (no cross-ASIN noise) and fully paginated per campaign batch,
     avoiding the 4000-event profile-wide cap that truncates high-volume accounts.
     """

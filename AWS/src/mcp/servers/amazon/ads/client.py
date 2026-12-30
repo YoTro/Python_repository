@@ -367,10 +367,13 @@ class AmazonAdsClient:
     async def list_campaigns(
         self,
         states: list[str] | None = None,
-        max_results: int = 100,
+        max_results: int | None = None,
     ) -> list[dict[str, Any]]:
         """
         List Sponsored Products campaigns (v3) with auto-pagination.
+
+        max_results=None (default) follows nextToken to the last page; pass a number to
+        cap the result (large accounts have thousands of campaigns).
 
         Returns per-campaign dict:
           campaign_id, name, state, daily_budget, start_date, end_date,
@@ -380,7 +383,8 @@ class AmazonAdsClient:
         next_token: str | None = None
 
         while True:
-            body: dict[str, Any] = {"maxResults": min(max_results, 100)}
+            page_size = 100 if max_results is None else min(max_results, 100)
+            body: dict[str, Any] = {"maxResults": page_size}
             if states:
                 body["stateFilter"] = {"include": [s.upper() for s in states]}
             if next_token:
@@ -396,10 +400,10 @@ class AmazonAdsClient:
             all_campaigns.extend([_parse_campaign(c) for c in page])
             next_token = data.get("nextToken")
 
-            if not next_token or len(all_campaigns) >= max_results:
+            if not next_token or (max_results is not None and len(all_campaigns) >= max_results):
                 break
 
-        return all_campaigns[:max_results]
+        return all_campaigns if max_results is None else all_campaigns[:max_results]
 
     # ── Ad Groups ──────────────────────────────────────────────────────────
 
@@ -781,23 +785,27 @@ class AmazonAdsClient:
             "orders_field": "purchases7d",
             "sales_field": "sales7d",
         },
+        # SB/SD v3 campaign reports have no purchases14d/sales14d columns (the API
+        # rejects them). SB "purchases"/"sales" use SB's 14-day attribution; SD uses the
+        # click-attributed purchasesClicks/salesClicks (excludes view-through), matching
+        # SD_PRODUCT below.
         "SB": {
             "adProduct": "SPONSORED_BRANDS",
             "reportTypeId": "sbCampaigns",
             "groupBy": ["campaign"],
-            "metrics": ["cost", "clicks", "impressions", "purchases14d", "sales14d"],
+            "metrics": ["cost", "clicks", "impressions", "purchases", "sales"],
             "spend_field": "cost",
-            "orders_field": "purchases14d",
-            "sales_field": "sales14d",
+            "orders_field": "purchases",
+            "sales_field": "sales",
         },
         "SD": {
             "adProduct": "SPONSORED_DISPLAY",
             "reportTypeId": "sdCampaigns",
             "groupBy": ["campaign"],
-            "metrics": ["cost", "clicks", "impressions", "purchases14d", "sales14d"],
+            "metrics": ["cost", "clicks", "impressions", "purchasesClicks", "salesClicks"],
             "spend_field": "cost",
-            "orders_field": "purchases14d",
-            "sales_field": "sales14d",
+            "orders_field": "purchasesClicks",
+            "sales_field": "salesClicks",
         },
         "STV": {
             "adProduct": "SPONSORED_TELEVISION",
@@ -1447,8 +1455,12 @@ class AmazonAdsClient:
         Return change history for SP campaigns.
 
         When campaign_ids is provided the API is called in batches of
-        _CH_BATCH_SIZE with parents=[{id, type:CAMPAIGN}] — avoiding the
-        profile-wide fetch that triggers 429 on large accounts.
+        _CH_BATCH_SIZE campaigns — avoiding the profile-wide fetch that triggers
+        429 on large accounts. CAMPAIGN events are selected with
+        eventTypeIds=[campaignId, ...]; child entity types (AD_GROUP, KEYWORD, ...)
+        with parents=[{campaignId}]. parents=[{campaignId}] on CAMPAIGN itself only
+        matches child entities, so the campaigns' own status/budget/bidding events
+        would be missing.
 
         When campaign_ids is empty, falls back to useProfileIdAdvertiser:true
         (profile-wide), which is the only option when no scope is known.
@@ -1551,9 +1563,9 @@ class AmazonAdsClient:
 
         if ids:
             # ── Campaign-batched mode ─────────────────────────────────────
-            # Each batch of _CH_BATCH_SIZE campaigns becomes one API request
-            # using parents=[{id, type:CAMPAIGN}].  Max _CH_CONCURRENCY in
-            # flight at once to stay well below rate-limit thresholds.
+            # Each batch of _CH_BATCH_SIZE campaigns becomes one API request:
+            # CAMPAIGN via eventTypeIds, child types via parents=[{campaignId}].
+            # Max _CH_CONCURRENCY in flight to stay below rate-limit thresholds.
             batches = [
                 ids[i : i + self._CH_BATCH_SIZE] for i in range(0, len(ids), self._CH_BATCH_SIZE)
             ]
@@ -1561,7 +1573,14 @@ class AmazonAdsClient:
 
             async def _fetch_batch(batch: list[str]) -> list[dict]:
                 parents = [{"campaignId": cid} for cid in batch]
-                et_cfg = {k: {**v, "parents": parents} for k, v in resolved_base.items()}
+                et_cfg: dict[str, Any] = {}
+                for k, v in resolved_base.items():
+                    cfg = {f: val for f, val in v.items() if f not in ("parents", "eventTypeIds")}
+                    if k == "CAMPAIGN":
+                        cfg["eventTypeIds"] = list(batch)
+                    else:
+                        cfg["parents"] = parents
+                    et_cfg[k] = cfg
                 body = {**base_fields, "eventTypes": et_cfg}
                 async with sem:
                     return await _paginate(body)
@@ -1601,15 +1620,18 @@ def _parse_campaign(c: dict) -> dict[str, Any]:
     adjustments = db.get("placementBidding", [])
     placement_map = {a["placement"]: a["percentage"] for a in adjustments if "placement" in a}
 
-    # Map internal strategy codes to human-readable UI names
-    # MANUAL -> Fixed bids
-    # AUTO_FOR_SALES -> Dynamic bids - down only
-    # LEGACY_FOR_SALES -> Dynamic bids - up and down (usually)
+    # Map v3 strategy codes to the Campaign Manager names
+    # (https://advertising.amazon.com/API/docs/en-us/sponsored-products/3-0/openapi/prod):
+    #   LEGACY_FOR_SALES -> Dynamic bids - down only
+    #   AUTO_FOR_SALES   -> Dynamic bids - up and down
+    #   MANUAL           -> Fixed bids
+    #   RULE_BASED       -> Rule-based bidding
     raw_strategy = db.get("strategy")
     strategy_map = {
         "MANUAL": "Fixed bids",
-        "AUTO_FOR_SALES": "Dynamic bids - down only",
-        "LEGACY_FOR_SALES": "Dynamic bids - up and down",
+        "LEGACY_FOR_SALES": "Dynamic bids - down only",
+        "AUTO_FOR_SALES": "Dynamic bids - up and down",
+        "RULE_BASED": "Rule-based bidding",
     }
     bidding_strategy = strategy_map.get(raw_strategy, raw_strategy)
 
