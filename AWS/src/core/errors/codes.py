@@ -161,6 +161,11 @@ _API_CODE_MAP: dict[str, dict[int | str, ErrorCode]] = {
         # HTTP 200 with JSON body {"code": "425"} — duplicate report creation
         "425": ErrorCode.DUPLICATE_REQUEST,
     },
+    "xiyouzhaoci": {
+        # src/mcp/servers/market/xiyouzhaoci/client.py — the `web-version` header is older than
+        # the live web app, or the route was retired ("旧版类目已失效，请强制刷新页面")
+        "RouterDeprecated": ErrorCode.INVALID_HEADER,
+    },
     "sp_api": {
         # LWA token endpoint "error" values during SP-API token refresh
         # (src/mcp/servers/amazon/sp_api/auth.py)

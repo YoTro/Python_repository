@@ -5,7 +5,6 @@ import logging
 import os
 import random
 import time
-from datetime import datetime
 from urllib.parse import quote
 
 from curl_cffi import requests
@@ -14,6 +13,7 @@ from src.core.errors import (
     ErrorCode,
     FatalError,
     RetryableError,
+    classify_api_code,
     classify_http,
     is_auth_error,
     is_retryable,
@@ -22,6 +22,7 @@ from src.core.utils.rate_headers import observe_response
 from src.gateway.rate_limit import RateLimiter
 
 from .auth import XiyouZhaociAuth
+from .headers import common_headers
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,63 @@ class XiyouAuthRequiredError(FatalError):
 
     def __init__(self, message="Xiyouzhaoci token expired or invalid. Re-authentication required."):
         super().__init__(message, code=ErrorCode.AUTH_REQUIRED)
+
+
+class XiyouRouterDeprecatedError(FatalError):
+    """Raised when the API answers code=RouterDeprecated.
+
+    Either the `web-version` header is older than the live web app, or the route itself has
+    been retired.
+    """
+
+    def __init__(self, message: str):
+        super().__init__(message, code=ErrorCode.INVALID_HEADER)
+
+
+# Errors the data methods let through instead of returning {}: callers (the MCP tool layer,
+# workflows) need them to ask for re-login or to report a broken endpoint.
+_PROPAGATE = (XiyouAuthRequiredError, XiyouRouterDeprecatedError)
+
+
+def _to_float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _traffic_score_entity(entity: dict) -> dict:
+    """Map a /v4/asins/traffic/distribution entity onto the old /v4/asins/trafficScore fields.
+
+    displayPosition.summary holds one row per traffic source ("organic", "advertising") with
+    current / last (this and the previous 7 days), ratio (share of the total) and growthRate;
+    the API sends ratio and growthRate as strings.
+    """
+    rows = (entity.get("displayPosition") or {}).get("summary") or []
+    by_source = {row.get("position"): row for row in rows}
+    organic = by_source.get("organic") or {}
+    advertising = by_source.get("advertising") or {}
+    total = previous = None
+    if by_source:
+        total = (organic.get("current") or 0) + (advertising.get("current") or 0)
+        previous = (organic.get("last") or 0) + (advertising.get("last") or 0)
+    return {
+        "asin": entity.get("asin"),
+        "country": entity.get("country"),
+        "organicTrafficScore": organic.get("current"),
+        "advertisingTrafficScore": advertising.get("current"),
+        "totalTrafficScore": total,
+        "previous7DaysOrganicTrafficScore": organic.get("last"),
+        "previous7DaysAdvertisingTrafficScore": advertising.get("last"),
+        "previous7DaysTotalTrafficScore": previous,
+        "organicTrafficScoreRatio": _to_float(organic.get("ratio")),
+        "advertisingTrafficScoreRatio": _to_float(advertising.get("ratio")),
+        "organicTrafficScoreGrowthRate": _to_float(organic.get("growthRate")),
+        "advertisingTrafficScoreGrowthRate": _to_float(advertising.get("growthRate")),
+        "totalTrafficScoreGrowthRate": (total - previous) / previous if previous else None,
+        "trafficScoreExceed": _to_float(entity.get("exceed")),
+        "displayPosition": entity.get("displayPosition"),
+    }
 
 
 class XiyouZhaociAPI:
@@ -59,27 +117,7 @@ class XiyouZhaociAPI:
         self.base_url = "https://api.xydc.com"
         self.auth_token = self._load_token()
 
-        self.common_headers = {
-            "accept": "application/json, text/plain, */*",
-            "accept-language": "en,zh-CN;q=0.9,zh;q=0.8",
-            "content-type": "application/json",
-            "krs-ver": "1.0.0",
-            "select-lang": "zh-cn",
-            "web-version": "4.0",
-            "cache-control": "no-cache",
-            "pragma": "no-cache",
-            "priority": "u=1, i",
-            "origin": "https://www.xydc.com",
-            "referer": "https://www.xydc.com/",
-            "sec-ch-ua": '"Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"macOS"',
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-site",
-            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-        }
+        self.common_headers = common_headers()
         if self.auth_token:
             self.common_headers["authorization"] = self.auth_token
 
@@ -101,6 +139,7 @@ class XiyouZhaociAPI:
           - Layer 3 token-bucket acquisition before each attempt
           - Exponential backoff on 429 Too Many Requests (up to 3 retries)
           - Token reload and retry on 401 Unauthorized
+          - XiyouRouterDeprecatedError when the API answers code=RouterDeprecated
         """
         limiter = RateLimiter()
 
@@ -148,11 +187,36 @@ class XiyouZhaociAPI:
                         "Xiyouzhaoci token expired or invalid. Re-authentication required."
                     )
 
+            self._raise_if_deprecated(response, kwargs.get("headers") or self.common_headers)
             return response
 
         raise RetryableError(
             "xiyouzhaoci still rate limited after 3 retries",
             retry_after_seconds=120,
+        )
+
+    @staticmethod
+    def _raise_if_deprecated(response: requests.Response, sent_headers: dict) -> None:
+        """Raise XiyouRouterDeprecatedError if the body is the API's RouterDeprecated reply.
+
+        Without this the reply only surfaces as an HTTP 4xx, and the data methods turn it into {}.
+        """
+        try:
+            body = response.json()
+        except Exception:
+            return
+        if not isinstance(body, dict):
+            return
+        code = body.get("code")
+        if not isinstance(code, (str, int)):
+            return
+        if classify_api_code(code, "xiyouzhaoci") != ErrorCode.INVALID_HEADER:
+            return
+        raise XiyouRouterDeprecatedError(
+            f"Xiyouzhaoci answered RouterDeprecated ({body.get('msg', '')}) with "
+            f"web-version={sent_headers.get('web-version')}. Set XIYOU_WEB_VERSION (or update "
+            f"DEFAULT_WEB_VERSION in xiyouzhaoci/headers.py) to the version the live web app "
+            f"sends; if the error persists, the route itself was retired."
         )
 
     @property
@@ -190,11 +254,6 @@ class XiyouZhaociAPI:
                 self.common_headers["authorization"] = self.auth_token
         return res
 
-    @staticmethod
-    def _krs_ver() -> str:
-        """Generate a dynamic krs-ver timestamp header value."""
-        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     # ── Shared: poll + download ──────────────────────────────────────────
 
     def _poll_and_download(
@@ -213,13 +272,14 @@ class XiyouZhaociAPI:
         """
         headers = self.common_headers.copy()
         headers["request-url"] = request_url_header
-        headers["krs-ver"] = self._krs_ver()
 
         for i in range(max_retries):
             try:
                 response = self._request("POST", status_url, headers=headers, json=status_payload)
                 response.raise_for_status()
                 status_res = response.json()
+            except _PROPAGATE:
+                raise
             except Exception as e:
                 logger.error(f"Error polling resource status: {e}")
                 time.sleep(poll_interval)
@@ -271,37 +331,39 @@ class XiyouZhaociAPI:
     # ── ASIN reverse-lookup ──────────────────────────────────────────────
 
     def lookup_asin(self, country: str, asin: str) -> dict:
-        """Look up keyword data for a specific ASIN using the v3 research API."""
-        url = f"{self.base_url}/v3/asins/research/list/resource"
+        """Start an export of an ASIN's reverse-lookup keywords (v4 research API).
+
+        The v3 route answers RouterDeprecated. v4 takes the same flat body as
+        get_asin_keywords; the status poll is /v4/resource/status.
+        """
+        url = f"{self.base_url}/v4/asins/research/list/resource"
         payload = {
             "resource": {"country": country, "asin": asin},
-            "biz": {
-                "asin": asin,
-                "country": country,
-                "page": 1,
-                "pageSize": 50,
-                "query": "",
-                "orders": [{"field": "follow", "order": "desc"}],
-                "filters": [{"field": "asinResearchType", "filter": ["all"]}],
-                "rangeFilters": [],
-                "cycleFilter": {
-                    "cycle": "daily",
-                    "period": "last7days",
-                    "startCycle": {"startDate": "", "endDate": ""},
-                    "endCycle": {"startDate": "", "endDate": ""},
-                },
-                "tableType": "asinResearchTotalList",
+            "asin": asin,
+            "country": country,
+            "page": 1,
+            "pageSize": 50,
+            "query": "",
+            "orders": [{"field": "follow", "order": "desc"}],
+            "filters": [{"field": "asinResearchType", "filter": ["all"]}],
+            "rangeFilters": [],
+            "cycleFilter": {
+                "cycle": "daily",
+                "period": "last7days",
+                "startCycle": {"startDate": "", "endDate": ""},
+                "endCycle": {"startDate": "", "endDate": ""},
             },
         }
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/asin/look_up/{country}/{asin}"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"Looking up ASIN {asin} in {country}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error looking up ASIN {asin}: {e}")
             return {}
@@ -346,60 +408,61 @@ class XiyouZhaociAPI:
 
     def analyze_keyword(self, country: str, keyword: str) -> dict:
         """
-        Request keyword analysis resource.
+        Request keyword analysis resource (v4; the v3 route answers RouterDeprecated).
+        v4 takes the former "biz" fields at the top level of the body.
         Returns the raw API response containing a resourceId.
         """
-        url = f"{self.base_url}/v3/searchTerms/analysis/list/resource"
+        url = f"{self.base_url}/v4/searchTerms/analysis/list/resource"
         encoded_keyword = quote(keyword, safe="")
         payload = {
             "resource": {"country": country, "searchTerm": keyword},
-            "biz": {
-                "query": "",
-                "keyword": keyword,
-                "searchTerm": keyword,
-                "country": country,
-                "page": 1,
-                "pageSize": 50,
-                "orders": [{"field": "traffic", "order": "desc"}],
-                "filters": [],
-                "rangeFilters": [],
-                "cycleFilter": {
-                    "cycle": "daily",
-                    "period": "last7days",
-                    "startCycle": {"startDate": "", "endDate": ""},
-                    "endCycle": {"startDate": "", "endDate": ""},
-                },
+            "query": "",
+            "keyword": keyword,
+            "searchTerm": keyword,
+            "country": country,
+            "page": 1,
+            "pageSize": 50,
+            "orders": [{"field": "traffic", "order": "desc"}],
+            "filters": [],
+            "rangeFilters": [],
+            "cycleFilter": {
+                "cycle": "daily",
+                "period": "last7days",
+                "startCycle": {"startDate": "", "endDate": ""},
+                "endCycle": {"startDate": "", "endDate": ""},
             },
         }
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/search_term/look_up/{country}/{encoded_keyword}"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"Analyzing keyword '{keyword}' in {country}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error analyzing keyword '{keyword}': {e}")
             return {}
 
     def check_keyword_status(self, country: str, keyword: str, resource_id: str) -> dict:
         """Poll the status of a keyword analysis resource."""
-        url = f"{self.base_url}/v3/resource/status"
+        url = f"{self.base_url}/v4/resource/status"
         encoded_keyword = quote(keyword, safe="")
         payload = {
             "resource": {"country": country, "searchTerm": keyword},
-            "biz": {"resourceId": str(resource_id)},
+            "resourceId": str(resource_id),
         }
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/search_term/look_up/{country}/{encoded_keyword}"
-        headers["krs-ver"] = self._krs_ver()
 
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error checking keyword status for '{keyword}': {e}")
             return {}
@@ -432,10 +495,10 @@ class XiyouZhaociAPI:
         encoded_keyword = quote(keyword, safe="")
         return self._poll_and_download(
             resource_id=resource_id,
-            status_url=f"{self.base_url}/v3/resource/status",
+            status_url=f"{self.base_url}/v4/resource/status",
             status_payload={
                 "resource": {"country": country, "searchTerm": keyword},
-                "biz": {"resourceId": str(resource_id)},
+                "resourceId": str(resource_id),
             },
             request_url_header=f"/detail/search_term/look_up/{country}/{encoded_keyword}",
             output_path=os.path.join(
@@ -478,13 +541,14 @@ class XiyouZhaociAPI:
 
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/asin_compare/look_up/{country}/{asins_str}"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"Comparing {len(asins)} ASINs in {country} for period {period}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error initiating ASIN comparison: {e}")
             return {}
@@ -544,14 +608,13 @@ class XiyouZhaociAPI:
 
         headers = self.common_headers.copy()
         headers["request-url"] = "/detail/ranking_list"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"Querying ABA top ASINs for {len(search_terms)} search terms in {country}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
-        except XiyouAuthRequiredError:
+        except _PROPAGATE:
             raise
         except Exception as e:
             logger.error(f"Error querying ABA top ASINs: {e}")
@@ -584,13 +647,14 @@ class XiyouZhaociAPI:
 
         headers = self.common_headers.copy()
         headers["request-url"] = "/detail/ranking_list"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"Querying search terms ranking for query '{query}' in {country}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error querying search terms ranking for '{query}': {e}")
             return {}
@@ -598,26 +662,49 @@ class XiyouZhaociAPI:
     def get_traffic_scores(self, country: str, asins: list[str]) -> dict:
         """
         Fetch 7-day traffic scores for a list of ASINs.
-        Useful fields: advertisingTrafficScoreRatio (Ad dependency), totalTrafficScoreGrowthRate (Growth).
-        """
-        url = f"{self.base_url}/v4/asins/trafficScore"
 
-        payload = {"asins": asins, "country": country}
+        Reads POST /v4/asins/traffic/distribution, which the web app now uses for these numbers;
+        /v4/asins/trafficScore answers RouterDeprecated. The organic/advertising summary is mapped
+        onto the old trafficScore field names, so callers keep working:
+
+            {"entities": [{"asin", "country",
+                           "organicTrafficScore", "advertisingTrafficScore", "totalTrafficScore",
+                           "previous7DaysOrganicTrafficScore",
+                           "previous7DaysAdvertisingTrafficScore",
+                           "previous7DaysTotalTrafficScore",
+                           "organicTrafficScoreRatio", "advertisingTrafficScoreRatio",
+                           "organicTrafficScoreGrowthRate", "advertisingTrafficScoreGrowthRate",
+                           "totalTrafficScoreGrowthRate", "trafficScoreExceed",
+                           "displayPosition": {...}}]}
+
+        Useful fields: advertisingTrafficScoreRatio (ad dependency, 0–1) and
+        totalTrafficScoreGrowthRate (last 7 days vs. the 7 days before). displayPosition keeps
+        the raw per-placement breakdown.
+        """
+        if not asins:
+            return {"entities": []}
+
+        url = f"{self.base_url}/v4/asins/traffic/distribution"
+        payload = {
+            "resource": {"country": country, "asin": asins[0]},
+            "asins": asins,
+            "country": country,
+        }
 
         headers = self.common_headers.copy()
-        # Use the first ASIN for the request-url header to match Xiyou's behavior
-        first_asin = asins[0] if asins else "unknown"
-        headers["request-url"] = f"/detail/asin/look_up/{country}/{first_asin}"
-        headers["krs-ver"] = self._krs_ver()
+        headers["request-url"] = f"/detail/asin/look_up/{country}/{asins[0]}"
 
         logger.info(f"Querying traffic scores for {len(asins)} ASINs in {country}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
-            return response.json()
+            raw = response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error querying traffic scores: {e}")
             return {}
+        return {"entities": [_traffic_score_entity(e) for e in raw.get("entities") or []]}
 
     def get_asin_keywords(
         self,
@@ -669,13 +756,14 @@ class XiyouZhaociAPI:
 
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/asin/look_up/{country}/{asin}?listType=dataList"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"[xiyouzhaoci] get_asin_keywords: {asin} {country} {start_date}→{end_date}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"[xiyouzhaoci] get_asin_keywords error for {asin}: {e}")
             return {}
@@ -708,13 +796,14 @@ class XiyouZhaociAPI:
 
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/asin/look_up/{country}/{asin}"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"Querying daily trends for {asin} ({start_date} to {end_date})")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"Error querying ASIN daily trends: {e}")
             return {}
@@ -730,7 +819,9 @@ class XiyouZhaociAPI:
         """
         Fetch daily organic rank trends for an ASIN × keyword combination.
 
-        POST /v3/asinSearchTerms/rank/trends/daily
+        POST /v4/asinSearchTerms/rank/trends/daily — the endpoint the web app uses. The v3 route
+        was kept for the browser plugin and now answers RouterDeprecated. Unlike v3, the
+        entities sit at the top level of the body, not under "biz".
 
         Supports up to 24 calendar months of history per request.
 
@@ -739,7 +830,8 @@ class XiyouZhaociAPI:
              "trends": [{"localDate": "2026-01-01T00:00:00-08:00",
                          "displayPositions": {
                              "or": {"page": 1, "pageRank": 5, "totalRank": 5,
-                                    "campaignId": "", "adId": "", ...}
+                                    "campaignId": "", "adId": "", ...},
+                             # plus ad placements (e.g. "sp", "sb") on days with ads
                          }}, ...]}
 
         :param search_terms: list of keyword strings (≤5 per call recommended).
@@ -753,25 +845,22 @@ class XiyouZhaociAPI:
         if len(end_date) == 10:
             end_date += "T00:00:00.000-07:00"
 
-        url = f"{self.base_url}/v3/asinSearchTerms/rank/trends/daily"
+        url = f"{self.base_url}/v4/asinSearchTerms/rank/trends/daily"
         payload = {
             "resource": {"country": country, "asin": asin},
-            "biz": {
-                "entities": [
-                    {
-                        "asin": asin,
-                        "country": country,
-                        "searchTerm": term,
-                        "startDate": start_date,
-                        "endDate": end_date,
-                    }
-                    for term in search_terms
-                ]
-            },
+            "entities": [
+                {
+                    "asin": asin,
+                    "country": country,
+                    "searchTerm": term,
+                    "startDate": start_date,
+                    "endDate": end_date,
+                }
+                for term in search_terms
+            ],
         }
         headers = self.common_headers.copy()
         headers["request-url"] = f"/detail/asin/look_up/{country}/{asin}"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(
             f"[xiyouzhaoci] rank trends: asin={asin} terms={search_terms} "
@@ -781,8 +870,60 @@ class XiyouZhaociAPI:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"[xiyouzhaoci] rank trends error: {e}")
+            return {}
+
+    def get_asin_bsr_trends(self, country: str, asin: str, start_date: str, end_date: str) -> dict:
+        """
+        Fetch daily Best Sellers Rank history for an ASIN, root and leaf categories.
+
+        POST /v3/asins/info/extend/trends. get_asin_daily_trends carries price and ratings only.
+
+        Response shape:
+            {"entities": [{"country": "US", "asin": "B0XX", "cycle": "daily",
+                           "categoryTree": [{"categoryId": "2972638011",
+                                             "name": "Patio, Lawn & Garden",
+                                             "root": true, "level": 0}, ...],
+                           "trends": [{"cycleDate": {"startDate": "2026-12-20",
+                                                     "endDate": "2026-12-20"},
+                                       "values": [{"categoryId": "2972638011",
+                                                   "rank": 498}, ...]}, ...]}]}
+
+        :param start_date: YYYY-MM-DD (a full ISO string is cut to its date).
+        :param end_date:   YYYY-MM-DD (a full ISO string is cut to its date).
+        :returns:          Raw JSON response or {} on error.
+        """
+        start, end = start_date[:10], end_date[:10]
+        url = f"{self.base_url}/v3/asins/info/extend/trends"
+        payload = {
+            "resource": {"country": country, "asin": asin},
+            "biz": {
+                "entities": [
+                    {
+                        "asin": asin,
+                        "country": country,
+                        "cycle": "daily",
+                        "startCycle": {"startDate": start, "endDate": start},
+                        "endCycle": {"startDate": end, "endDate": end},
+                    }
+                ]
+            },
+        }
+        headers = self.common_headers.copy()
+        headers["request-url"] = f"/detail/asin/look_up/{country}/{asin}"
+
+        logger.info(f"[xiyouzhaoci] BSR trends: asin={asin} ({start} → {end})")
+        try:
+            response = self._request("POST", url, headers=headers, json=payload)
+            response.raise_for_status()
+            return response.json()
+        except _PROPAGATE:
+            raise
+        except Exception as e:
+            logger.error(f"[xiyouzhaoci] BSR trends error for {asin}: {e}")
             return {}
 
     def get_search_term_trends(
@@ -844,13 +985,14 @@ class XiyouZhaociAPI:
 
         headers = self.common_headers.copy()
         headers["request-url"] = "/detail/ranking_list"
-        headers["krs-ver"] = self._krs_ver()
 
         logger.info(f"[xiyouzhaoci] search-term trends: '{search_term}' country={country}")
         try:
             response = self._request("POST", url, headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
+        except _PROPAGATE:
+            raise
         except Exception as e:
             logger.error(f"[xiyouzhaoci] search_term_trends error: {e}")
             return {}

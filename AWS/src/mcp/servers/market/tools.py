@@ -392,6 +392,7 @@ async def handle_market_tool(name: str, arguments: dict) -> list[TextContent]:
             "xiyou_get_search_term_trends": "get_search_term_trends",
             "xiyou_get_asin_keywords": "get_asin_keywords",
             "xiyou_get_asin_search_term_rank_trends": "get_asin_search_term_rank_trends",
+            "xiyou_get_asin_bsr_trends": "get_asin_bsr_trends",
         }
 
         if name in tool_map:
@@ -864,9 +865,13 @@ market_tools = [
         name="xiyou_get_traffic_scores",
         description=(
             "[Xiyouzhaoci] Fetch 7-day rolling traffic metrics for a list of ASINs. "
-            "Returns list of {asin, traffic_score, ad_traffic_ratio (ad dependency 0–1), "
-            "organic_traffic_ratio, traffic_growth_rate (7d change %). "
-            "ad_traffic_ratio > 0.7 signals high ad dependency — organic rank may drop if ads stop. "
+            "Returns {entities: [{asin, country, totalTrafficScore, organicTrafficScore, "
+            "advertisingTrafficScore, advertisingTrafficScoreRatio (ad dependency 0–1), "
+            "organicTrafficScoreRatio, totalTrafficScoreGrowthRate (last 7d vs. prior 7d, "
+            "fraction), previous7Days*TrafficScore, trafficScoreExceed (share of ASINs this one "
+            "beats), displayPosition (per-placement breakdown)}]}. "
+            "advertisingTrafficScoreRatio > 0.7 signals high ad dependency — organic rank may "
+            "drop if ads stop. "
             "DATA LAG: a given PT calendar day's traffic score does not start publishing until "
             "~5:00 AM Beijing Time two days later (≈2:00 PM PT the day before under PDT, "
             "1:00 PM PT under PST) — e.g. the score for Aug 10, 2026 (PT) only began updating "
@@ -1014,7 +1019,8 @@ market_tools = [
             "(halo effect); (2) provide time-series input for ITS/CausalImpact rank analysis; "
             "(3) identify keywords where ads are compensating for poor organic rank. "
             "Response shape: {entities: [{country, asin, searchTerm, "
-            "trends: [{localDate, displayPositions: {or: {page, pageRank, totalRank}}}]}]}"
+            "trends: [{localDate, displayPositions: {or: {page, pageRank, totalRank}}}]}]}. "
+            "displayPositions also carries ad placements (e.g. sp, sb) on days with ads."
         ),
         inputSchema={
             "type": "object",
@@ -1049,6 +1055,31 @@ market_tools = [
                 },
             },
             "required": ["asin", "search_terms", "start_date", "end_date"],
+        },
+    ),
+    Tool(
+        name="xiyou_get_asin_bsr_trends",
+        description=(
+            "[Xiyouzhaoci] Fetch daily Best Sellers Rank (BSR) history for an ASIN in its root "
+            "category and leaf categories. Returns {entities: [{country, asin, cycle, "
+            "categoryTree: [{categoryId, name, root, level}], trends: [{cycleDate: "
+            "{startDate, endDate}, values: [{categoryId, rank}]}]}]}. Match values to "
+            "categoryTree by categoryId; lower rank = better. Use this for peak-season rank, "
+            "BSR before/after a promotion, or rank trend vs. competitors."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "asin": {"type": "string", "description": "Amazon ASIN"},
+                "country": {
+                    "type": "string",
+                    "default": "US",
+                    "description": "Amazon marketplace country code",
+                },
+                "start_date": {"type": "string", "description": "Start date YYYY-MM-DD"},
+                "end_date": {"type": "string", "description": "End date YYYY-MM-DD"},
+            },
+            "required": ["asin", "start_date", "end_date"],
         },
     ),
 ]
@@ -1118,6 +1149,10 @@ _MARKET_META = {
     "xiyou_get_asin_keywords": (
         "DATA",
         "JSON list of keywords driving traffic to an ASIN, with topAsins per keyword and traffic ratio breakdown",
+    ),
+    "xiyou_get_asin_bsr_trends": (
+        "DATA",
+        "JSON containing daily BSR history per category (root and leaf) for an ASIN",
     ),
 }
 
