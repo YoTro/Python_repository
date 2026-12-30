@@ -59,6 +59,7 @@ src/job51/nc_env/data/*.png
 
 # ── Credentials & environment ─────────────────────────────────────────
 .env
+config/amapkey.json
 .env.local
 .env.*.local
 config/amapkey.json

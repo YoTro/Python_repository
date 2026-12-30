@@ -91,6 +91,28 @@ class TestExtractSkills(unittest.TestCase):
                          len(set(r["ai_skills_found"])))
 
 
+class TestWordBoundaries(unittest.TestCase):
+    """英文缩写紧挨中文时要能识别；英文单词内部的子串不能误判。"""
+
+    def test_acronyms_next_to_chinese(self):
+        self.assertIn("rag", extract_skills("有RAG和微调经验")["ai_skills_found"])
+        self.assertIn("r语言", extract_skills("熟悉R语言和Tableau")["ai_skills_found"])
+        self.assertEqual(extract_skills("熟悉PyTorch")["ai_skill_tier"], 3)
+
+    def test_no_substring_false_positives(self):
+        # "rag" inside leverage / average / storage / coverage is not RAG
+        r = extract_skills("Leverage data to grow average order value; manage storage and coverage")
+        self.assertFalse(r["has_ai_skill"])
+        self.assertEqual(r["ai_skills_found"], [])
+
+    def test_tech_skills_whole_words(self):
+        r = extract_skills("Build trust with JavaScript teams")
+        self.assertEqual(r["tech_skills"], [])
+        r = extract_skills("熟悉Java、Rust和AWS")
+        for skill in ("java", "rust", "aws"):
+            self.assertIn(skill, r["tech_skills"])
+
+
 class TestEnrichDataframe(unittest.TestCase):
 
     def _make_df(self):

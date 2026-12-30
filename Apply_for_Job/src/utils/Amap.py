@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -21,7 +22,9 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-_KEY_FILE = Path(__file__).parents[2] / "config" / "amapkey.json"
+_PROJECT_ROOT = Path(__file__).parents[2]
+_KEY_FILE = _PROJECT_ROOT / "config" / "amapkey.json"  # legacy fallback, gitignored
+_PLACEHOLDER_KEYS = {"替换此处", "YOUR_AMAP_KEY"}
 _BASE_URL = "https://restapi.amap.com/v3"
 
 # 静态城市线级表（与 normalizer.py 保持一致）
@@ -36,17 +39,24 @@ _STATIC_TIER: dict[str, int] = {
 
 @lru_cache(maxsize=1)
 def _load_key() -> str:
-    if not _KEY_FILE.exists():
-        raise FileNotFoundError(
-            f"Amap key file not found: {_KEY_FILE}\n"
-            "Create config/amapkey.json with {\"key\": \"YOUR_KEY\"}"
-        )
-    with open(_KEY_FILE, encoding="utf-8") as f:
-        data = json.load(f)
-    key = data.get("key", "").strip()
-    if not key:
-        raise ValueError("Amap key is empty in config/amapkey.json")
-    return key
+    """
+    Amap Web-service key from AMAP_KEY (environment or the project's .env, which is
+    gitignored), falling back to the legacy config/amapkey.json.
+    """
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(_PROJECT_ROOT / ".env", override=False)
+    except ImportError:
+        pass
+    key = os.environ.get("AMAP_KEY", "").strip()
+    if key:
+        return key
+    if _KEY_FILE.exists():
+        with open(_KEY_FILE, encoding="utf-8") as f:
+            key = str(json.load(f).get("key") or "").strip()
+        if key and key not in _PLACEHOLDER_KEYS:
+            return key
+    raise ValueError("Amap key not set: add AMAP_KEY=<your key> to .env (see .env.example)")
 
 
 # ── low-level request helper ───────────────────────────────────────────

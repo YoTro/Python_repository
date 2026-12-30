@@ -8,9 +8,10 @@ Page architecture (discovered via live testing):
         .metaData.mosaicProviderJobCardsModel.results[]
     Each result contains: jobkey, displayTitle, company.name,
     formattedLocation, salarySnippet.text (optional), snippet (JD preview).
-  - Full JD lives in the detail page (viewjob?jk=…):
-        <div id="jobDescriptionText">   ← full description
-        Salary / employment-type appear in header attribute spans.
+  - Full JD lives in the detail page (viewjob?jk=…). Since the 2026-12 redesign:
+        .simple-job-description-html            ← full description
+        [data-testid="structured-job-summary"]  ← salary / employment type
+    (the old <div id="jobDescriptionText"> layout is still tried as a fallback).
   - Pagination: start=0, 10, 20 … (10 results per page by default)
 
 Scrape strategy:
@@ -18,10 +19,12 @@ Scrape strategy:
   2. Execute JS to pull structured data from window.mosaic.providerData.
   3. If JS data is empty (bot-block / layout change) fall back to scraping
      data-jk attributes from the DOM to collect job keys/URLs.
-  4. For each job URL, navigate and parse #jobDescriptionText.
+  4. For each job URL, navigate and parse the description block.
   5. Save to CSV.
 
-No login is required for basic job browsing.
+Login: search pages work without signing in, but job detail pages (viewjob) now
+redirect to secure.indeed.com/auth unless the debug Chrome is signed in to Indeed.
+When that happens the scraper stops fetching details and keeps the search-page data.
 
 Prerequisites:
   Chrome running with remote debugging:
@@ -44,6 +47,8 @@ from typing import Optional
 import pandas as pd
 from tqdm import tqdm
 
+from src.utils.bot_check import BotCheckBlocked, LoginRequired, page_title, wait_for_human_check
+
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://www.indeed.com/jobs"
@@ -62,6 +67,33 @@ _POSTED_RE = re.compile(
     r'posted|just posted|today|yesterday|\d+\s*(day|hour|week|month)',
     re.IGNORECASE,
 )
+
+
+def _is_sign_in_page(tab) -> bool:
+    """True if Indeed redirected the current page to its sign-in flow."""
+    try:
+        url = (tab.url or "").lower()
+    except Exception:
+        url = ""
+    return "secure.indeed.com" in url or page_title(tab).lower().startswith("sign in")
+
+
+def _split_company_metadata(text: str) -> tuple[str, str]:
+    """
+    Split the detail header's company block, e.g.
+    "PillPack, LLC\n (part of Amazon.com)\n·\n3.1\nRemote" -> ("PillPack, LLC", "Remote").
+    Separators, star ratings and "(part of …)" lines are dropped; location is the last line left.
+    """
+    lines = [ln.strip() for ln in text.split("\n")]
+    lines = [
+        ln for ln in lines
+        if ln and ln not in ("·", "-", "•")
+        and not re.fullmatch(r"\d(\.\d)?", ln)
+        and not ln.lower().startswith("(part of")
+    ]
+    if not lines:
+        return "", ""
+    return lines[0], (lines[-1] if len(lines) > 1 else "")
 
 
 def _build_search_url(query: str, location: str, page: int) -> str:
@@ -200,6 +232,8 @@ def _fetch_search_page_jobs(tab, url: str) -> list[dict]:
     Tries JS extraction first; falls back to DOM scraping.
     """
     tab.get(url)
+    if not wait_for_human_check(tab, "Indeed"):
+        raise BotCheckBlocked("Indeed bot check was not completed")
     # Wait for job cards to appear (up to ~12s)
     for _ in range(4):
         time.sleep(3)
@@ -232,18 +266,25 @@ def _parse_detail_page(tab, url: str) -> dict:
     """
     Navigate to a job detail page and extract full JD and metadata.
 
-    Stable selectors (verified against live Indeed pages):
-      #jobDescriptionText                              ← full JD
-      [data-testid="jobsearch-JobInfoHeader-title"]   ← title
-      [data-testid="inlineHeader-companyName"]        ← company
-      [data-testid="inlineHeader-companyLocation"]    ← location
-      [data-testid="jobsearch-OtherJobDetailsContainer"] ← "$NNK - $NNK a year - Full-time"
+    Selectors of the current layout (verified 2026-12 on live, signed-in pages):
+      .simple-job-description-html                ← full JD
+      [data-testid="vj-job-title"]                ← title
+      [data-testid="company-info-metadata"]       ← "Company\n(part of …)\n·\n3.1\nLocation"
+      [data-testid="structured-job-summary"]      ← "Job details\n$NNK - $NNK a year\n…\nFull-time"
+    Older layout, kept as fallbacks:
+      #jobDescriptionText, [data-testid="jobsearch-JobInfoHeader-title"],
+      [data-testid="inlineHeader-companyName"], [data-testid="inlineHeader-companyLocation"],
+      [data-testid="jobsearch-OtherJobDetailsContainer"], [data-testid="vjJobDetails-test"]
 
     NOTE: DrissionPage's run_js() returns None for IIFE-style JS
     ((function(){...})()).  Must use direct `return` style.
     """
     tab.get(url)
     time.sleep(random.uniform(2.5, 4.0))
+    if _is_sign_in_page(tab):
+        raise LoginRequired("Indeed redirected the job page to sign-in")
+    if not wait_for_human_check(tab, "Indeed"):
+        raise BotCheckBlocked("Indeed bot check was not completed")
 
     title = company = location = description = salary_raw = ""
     employment_type = posted_time = ""
@@ -251,13 +292,14 @@ def _parse_detail_page(tab, url: str) -> dict:
     final_url = tab.url
 
     # ── Full description ──────────────────────────────────────────────
-    for sel in (
-        "css:#jobDescriptionText",
-        "css:[id*='jobDescription']",
-        "css:.jobsearch-jobDescriptionText",
+    for sel, wait in (
+        ("css:.simple-job-description-html", 6),
+        ("css:#jobDescriptionText", 1),
+        ("css:[id*='jobDescription']", 1),
+        ("css:.jobsearch-jobDescriptionText", 1),
     ):
         try:
-            el = tab.ele(sel, timeout=6)
+            el = tab.ele(sel, timeout=wait)
             if el and el.text and len(el.text) > 50:
                 description = el.text.strip()
                 break
@@ -272,18 +314,30 @@ function txt(sel) {
     return el ? el.innerText.trim() : "";
 }
 return {
-    title:     txt('[data-testid="jobsearch-JobInfoHeader-title"]')
+    title:     txt('[data-testid="vj-job-title"]')
+             || txt('[data-testid="jobsearch-JobInfoHeader-title"]')
              || txt('h1'),
     company:   txt('[data-testid="inlineHeader-companyName"]'),
     location:  txt('[data-testid="inlineHeader-companyLocation"]'),
+    metadata:  txt('[data-testid="company-info-metadata"]'),
+    summary:   txt('[data-testid="structured-job-summary"]'),
     otherInfo: txt('[data-testid="jobsearch-OtherJobDetailsContainer"]'),
     vjDetails: txt('[data-testid="vjJobDetails-test"]')
 };
 """)
         if meta and isinstance(meta, dict):
+            meta_company, meta_location = _split_company_metadata(meta.get("metadata", "") or "")
             title    = meta.get("title", "")    or title
-            company  = meta.get("company", "")  or company
-            location = meta.get("location", "") or location
+            company  = meta.get("company", "")  or meta_company or company
+            location = meta.get("location", "") or meta_location or location
+
+            # Current layout: one summary block, salary and job type on their own lines.
+            for ln in (meta.get("summary", "") or "").split("\n"):
+                ln = ln.strip()
+                if not salary_raw and _SALARY_RE.search(ln):
+                    salary_raw = ln
+                elif not employment_type and ln.lower() in _EMPLOYMENT_TYPES:
+                    employment_type = ln
 
             # Parse salary + employment type.
             #
@@ -398,7 +452,11 @@ def scrape_indeed(
             search_url = _build_search_url(query, location, page_num)
             print(f"\n[Indeed] Search page {page_num}/{max_pages}")
 
-            page_jobs = _fetch_search_page_jobs(tab, search_url)
+            try:
+                page_jobs = _fetch_search_page_jobs(tab, search_url)
+            except BotCheckBlocked:
+                print("  Bot check not completed — stopping the search.")
+                break
             print(f"  Found {len(page_jobs)} job listings")
             all_jobs.extend(page_jobs)
 
@@ -434,6 +492,13 @@ def scrape_indeed(
                     for k, v in detail.items():
                         if v or k not in job or not job[k]:
                             job[k] = v
+                except LoginRequired:
+                    print("\n[Indeed] Job detail pages require sign-in: log in to Indeed in the debug "
+                          "Chrome window for full descriptions. Keeping search-page data for all jobs.")
+                    break
+                except BotCheckBlocked:
+                    print("\n[Indeed] Bot check not completed — skipping the remaining detail pages.")
+                    break
                 except Exception as exc:
                     logger.warning("Detail fetch failed for %s: %s",
                                    job.get("url"), exc)

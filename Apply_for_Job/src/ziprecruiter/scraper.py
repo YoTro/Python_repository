@@ -17,7 +17,11 @@ Scrape strategy:
   3. For each job URL, navigate the browser and parse the <section> DOM.
   4. Save to CSV.
 
-No login is required for basic job browsing.
+Login: job search now requires a signed-in session (as of 2026-12, /jobs-search
+redirects to /authn/login), so sign in to ZipRecruiter in the debug Chrome first.
+ZipRecruiter may also show a Cloudflare check ("Just a moment...", HTTP 403) to automated
+sessions. It does not clear by itself: when it appears the scraper waits for you to
+complete it in the debug Chrome window.
 
 Prerequisites:
   Chrome running with remote debugging:
@@ -41,9 +45,20 @@ from typing import Optional
 import pandas as pd
 from tqdm import tqdm
 
+from src.utils.bot_check import BotCheckBlocked, LoginRequired, page_title, wait_for_human_check
+
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://www.ziprecruiter.com/jobs-search"
+
+
+def _is_sign_in_page(tab) -> bool:
+    """True if ZipRecruiter redirected the current page to its login form."""
+    try:
+        url = tab.url or ""
+    except Exception:
+        url = ""
+    return "/authn/login" in url or "job seeker login" in page_title(tab).lower()
 
 
 def _build_search_url(query: str, location: str, page: int) -> str:
@@ -111,13 +126,23 @@ def _fetch_search_page_html(tab, url: str, timeout: int = 25) -> str:
         except Exception:
             pass
 
+    # The login page carries JSON-LD too, so check for the redirect first.
+    if _is_sign_in_page(tab):
+        raise LoginRequired("ZipRecruiter redirected the search to its login page")
+
     # If network HTML looks good (has JSON-LD), use it directly
     if html_from_network and "application/ld+json" in html_from_network:
         return html_from_network
 
+    # A Cloudflare check (403 "Just a moment...") needs a person to complete it.
+    if not wait_for_human_check(tab, "ZipRecruiter"):
+        raise BotCheckBlocked("ZipRecruiter bot check was not completed")
+
     # Otherwise wait for the JS-rendered DOM and use that
     logger.debug("Network HTML missing JSON-LD — waiting for DOM render")
     time.sleep(6)
+    if _is_sign_in_page(tab):  # passing the check can land on the login page
+        raise LoginRequired("ZipRecruiter redirected the search to its login page")
     return tab.html
 
 
@@ -142,6 +167,10 @@ def _parse_detail_page(tab, url: str) -> dict:
     """
     tab.get(url)
     time.sleep(random.uniform(2.0, 3.5))
+    if not wait_for_human_check(tab, "ZipRecruiter"):
+        raise BotCheckBlocked("ZipRecruiter bot check was not completed")
+    if _is_sign_in_page(tab):
+        raise LoginRequired("ZipRecruiter redirected the job page to its login page")
 
     # Try section first, then main
     container = None
@@ -273,7 +302,15 @@ def scrape_ziprecruiter(
             search_url = _build_search_url(query, location, page_num)
             print(f"\n[ZipRecruiter] Search page {page_num}/{max_pages}")
 
-            html = _fetch_search_page_html(tab, search_url)
+            try:
+                html = _fetch_search_page_html(tab, search_url)
+            except BotCheckBlocked:
+                print("  Bot check not completed — stopping the search.")
+                break
+            except LoginRequired:
+                print("  ZipRecruiter now requires sign-in to search: log in to ZipRecruiter in the "
+                      "debug Chrome window, then rerun.")
+                break
             page_jobs = _extract_jobs_from_search_html(html)
 
             print(f"  Found {len(page_jobs)} job listings")
@@ -299,6 +336,12 @@ def scrape_ziprecruiter(
                     detail = _parse_detail_page(tab, job["url"])
                     # Merge detail into job dict (detail wins on all fields)
                     job.update(detail)
+                except BotCheckBlocked:
+                    print("\n[ZipRecruiter] Bot check not completed — skipping the remaining detail pages.")
+                    break
+                except LoginRequired:
+                    print("\n[ZipRecruiter] Job pages require sign-in — skipping the remaining detail pages.")
+                    break
                 except Exception as exc:
                     logger.warning("Detail fetch failed for %s: %s", job.get("url"), exc)
 

@@ -71,15 +71,12 @@ ZHIPIN_CITY_MAP = {
 # ══════════════════════════════════════════════════════════════════════
 
 def _resolve_proxy(proxy_url: Optional[str]):
+    """Return (requests proxies dict, proxy URL for Chrome) for --proxy-url, or (None, None)."""
     if not proxy_url:
         return None, None
     from src.utils.proxy import proxies as get_proxies
-    raw   = get_proxies(None if proxy_url is True else proxy_url)
-    http  = random.choice(raw["http"])  if isinstance(raw["http"],  list) else raw["http"]
-    https = random.choice(raw["https"]) if isinstance(raw["https"], list) else raw["https"]
-    http  = http  if http.startswith("http")  else f"http://{http}"
-    https = https if https.startswith("http") else f"http://{https}"
-    return {"http": http, "https": https}, http
+    proxies_dict = get_proxies(proxy_url)
+    return proxies_dict, proxies_dict["http"]
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -99,18 +96,28 @@ def run_51job(keyword: str, city: str, pages: int, proxy_url=None) -> Path:
         logger.info("[51job] Proxy enabled: %s", proxies_dict)
 
     nc_params = None
+    use_api = True
     for page in range(1, pages + 1):
         logger.info("[51job] Page %d/%d", page, pages)
-        api_success, nc_params = api_scraper.run(
-            keyword=keyword,
-            city_code=drission_scraper.get_city_code(city),
-            page_num=page,
-            output_csv_path=str(output_csv),
-            session=session,
-            nc_params=nc_params,
-        )
+        api_success = False
+        if use_api:
+            try:
+                api_success, nc_params = api_scraper.run(
+                    keyword=keyword,
+                    city_code=drission_scraper.get_city_code(city),
+                    page_num=page,
+                    output_csv_path=str(output_csv),
+                    session=session,
+                    nc_params=nc_params,
+                )
+            except Exception as e:
+                logger.warning("[51job] API scraper error on page %d: %s", page, e)
+            if not api_success:
+                # The WAF challenge blocks the HTTP path for the whole session, so stop
+                # retrying it and use the browser for the remaining pages.
+                use_api = False
+                logger.warning("[51job] API failed — using DrissionPage for this and later pages")
         if not api_success:
-            logger.warning("[51job] API failed — falling back to DrissionPage")
             try:
                 dp_proxy = proxies_dict["http"] if proxies_dict else None
                 drission_scraper.run_single_page(

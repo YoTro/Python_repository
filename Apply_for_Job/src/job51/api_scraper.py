@@ -12,6 +12,8 @@ import os
 import requests
 import subprocess
 
+from src.job51.common import is_waf_challenge, search_items, welfare_text
+
 OUT_FILE  = os.path.join(os.path.dirname(__file__), 'nc_env/data/challenge.json')
 OUT_CSV   = os.path.join(os.path.dirname(__file__), 'nc_env/data/jobs.csv') # This will be changed to data/job_data.csv later
 
@@ -85,7 +87,7 @@ def save_jobs_csv(items, keyword, output_csv_path):
     rows = []
     for item in items:
         job_id = item.get('jobId', '')
-        href = f'https://we.51job.com/pc/search?jobId={job_id}' if job_id else ''
+        href = item.get('jobHref') or (f'https://we.51job.com/pc/search?jobId={job_id}' if job_id else '')
         rows.append({
             'Job':        item.get('jobName', ''),
             'Salary':     item.get('provideSalaryString', ''),
@@ -94,7 +96,7 @@ def save_jobs_csv(items, keyword, output_csv_path):
             'Education':  item.get('degreeString', ''),
             'Experience': item.get('workYearString', ''),
             'UpdateDate': item.get('updateDateTime', ''),
-            'Welfare':    '|'.join(item.get('jobWelfare', [])) if isinstance(item.get('jobWelfare'), list) else item.get('jobWelfare', ''),
+            'Welfare':    welfare_text(item),
             'JobDetail':  clean_text(item.get('jobDescribe', '')),
             'Href':       href,
         })
@@ -139,16 +141,23 @@ def fetch_challenge(url):
 
     return None, html
 
+def _save_waf_html(html):
+    """保存拦截页供排查（目录不存在时自动创建）"""
+    path = os.path.join(os.path.dirname(__file__), 'nc_env', 'data', 'waf_response.html')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(html or '')
+
+
 def parse_request_info(html):
     """从 WAF 拦截页 HTML 提取 requestInfo（仅适用旧版 NC 滑块页）"""
     # 检测新版 Aliyun JS 挑战页（renderData / _waf_bd8ce2ce37）
     # 新版不含 token/refer，NC 补环境方案对此无效
-    if 'renderData' in html or '_waf_bd' in html or 'aliyunwaf_' in html:
+    if is_waf_challenge(html):
         print('[WAF] 51job 已切换至新版 Aliyun JS 挑战（非 NC 滑块），'
               'NC 补环境方案无法处理此类拦截。')
         print('[WAF] 将自动回退至 DrissionPage 浏览器方案，请确保系统已安装 Chrome。')
-        with open(os.path.join(os.path.dirname(__file__), 'nc_env/data/waf_response.html'), 'w', encoding='utf-8') as f:
-            f.write(html)
+        _save_waf_html(html)
         return None
 
     m_token  = re.search(r"token\s*:\s*['\"]([^'\"]+)['\"]", html)
@@ -159,8 +168,7 @@ def parse_request_info(html):
 
     if not m_token or not m_refer:
         print('[ERROR] 未找到 token/refer，WAF 响应已保存到 nc_env/data/waf_response.html')
-        with open(os.path.join(os.path.dirname(__file__), 'nc_env/data/waf_response.html'), 'w', encoding='utf-8') as f:
-            f.write(html)
+        _save_waf_html(html)
         return None
 
     return {
@@ -287,8 +295,7 @@ def run(keyword, city_code, page_num, output_csv_path, session=None, nc_params=N
     if nc_params:
         data = fetch_with_nc_params(session, url, nc_params)
         if data:
-            items = data.get('resultbody', {}).get('job', {}).get('items', [])
-            save_jobs_csv(items, keyword, output_csv_path)
+            save_jobs_csv(search_items(data), keyword, output_csv_path)
             return True, nc_params
         print('  [API Scraper] NC 参数已失效，重新发起请求')
         nc_params = None
@@ -298,8 +305,7 @@ def run(keyword, city_code, page_num, output_csv_path, session=None, nc_params=N
 
     if data:
         # 直接拿到 JSON
-        items = data.get('resultbody', {}).get('job', {}).get('items', [])
-        save_jobs_csv(items, keyword, output_csv_path)
+        save_jobs_csv(search_items(data), keyword, output_csv_path)
         return True, nc_params
 
     else:
@@ -325,8 +331,7 @@ def run(keyword, city_code, page_num, output_csv_path, session=None, nc_params=N
         # 用 NC 参数重试当前页
         data = fetch_with_nc_params(session, url, nc_params)
         if data:
-            items = data.get('resultbody', {}).get('job', {}).get('items', [])
-            save_jobs_csv(items, keyword, output_csv_path)
+            save_jobs_csv(search_items(data), keyword, output_csv_path)
             return True, nc_params
         else:
             print('  [API Scraper] NC 参数重试仍失败，API 方式失败')

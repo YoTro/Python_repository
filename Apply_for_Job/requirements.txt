@@ -19,7 +19,7 @@ python-dotenv>=1.0,<2.0
 openai>=1.12,<2.0          # DeepSeek + OpenAI (shared client)
 anthropic>=0.25,<1.0       # Anthropic Claude (optional)
 PyYAML>=6.0,<7.0           # candidate_profile.yaml loader
-# google-generativeai>=0.5  # Google Gemini (uncomment if needed)
+google-genai>=1.0,<3.0; python_version >= "3.9"   # Google Gemini (optional)
 
 # ── Dev / logging ─────────────────────────────────────────────────────
 colorlog>=6.8,<7.0         # optional coloured console output

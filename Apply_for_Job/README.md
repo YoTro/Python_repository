@@ -6,7 +6,7 @@
 
 | 模块 | 功能 |
 |---|---|
-| 采集层 | 51job API + WAF 绕过、Zhipin / ZipRecruiter / Indeed 浏览器自动化，支持代理 |
+| 采集层 | 51job（接口优先，被新版 WAF 拦截时自动改用浏览器）、Zhipin / ZipRecruiter / Indeed 浏览器自动化，支持代理 |
 | 标准化 | 统一多平台字段、解析薪资/经验、岗位名归一化 |
 | Chat Bot | AI Bot 扮演求职者，在真实招聘平台与 HR 对话，补全品类/客单价/站点等关键信息 |
 | 技能提取 | AI 技能三级分层（通用工具/数据能力/核心AI）+ 电商专项词表 |
@@ -42,7 +42,7 @@
 ├── .env                         # LLM API Key 及 provider 配置（gitignored）
 ├── .env.example                 # 配置模板
 ├── config/
-│   ├── amapkey.json             # 高德地图 API Key（地理编码需求时使用）
+│   ├── applicants.yaml          # 通勤计算的求职者出发地址
 │   └── job_categories.yaml      # 岗位归一化词典（可自由扩展）
 ├── data/
 │   ├── raw/                     # 爬虫原始 CSV + Chat Bot 对话结果
@@ -238,7 +238,7 @@ constraints:
 **LLM Provider 配置（`.env`）：**
 ```env
 HRC_PROVIDER=deepseek          # anthropic / openai / gemini / deepseek
-HRC_MODEL=deepseek-chat        # 留空则使用各 provider 默认模型
+HRC_MODEL=deepseek-flash       # 留空则使用各 provider 默认模型（Gemini 需 pip install google-genai）
 HRC_MAX_TURNS=6
 DEEPSEEK_API_KEY=sk-...
 # ANTHROPIC_API_KEY=sk-ant-...
@@ -257,12 +257,11 @@ DEEPSEEK_API_KEY=sk-...
 ### 代理支持
 
 ```bash
-# 自动获取代理
-python3 main.py scrape 51job "python" 深圳 3 --proxy-url
-
-# 指定代理地址
+# 指定代理地址（不写协议时按 http:// 处理）
 python3 main.py scrape 51job "python" 深圳 3 --proxy-url http://127.0.0.1:7890
 ```
+
+> 原来的“自动获取免费代理”模式已删除：唯一来源 proxylist.fatezero.org 已失效（HTTP 502）。
 
 ### Chrome 调试模式（Zhipin / ZipRecruiter / Indeed / Chat Bot 均需要）
 
@@ -279,8 +278,9 @@ python3 main.py scrape 51job "python" 深圳 3 --proxy-url http://127.0.0.1:7890
     --proxy-server="http://127.0.0.1:7890"
 ```
 
-> ZipRecruiter 和 Indeed 无需登录，直接浏览即可采集。  
-> BOSS直聘、拉勾、猎聘、LinkedIn 需在 Chrome 中提前完成登录。
+> **ZipRecruiter**：职位搜索现在必须登录（`/jobs-search` 会跳转到 `/authn/login`），请先在调试 Chrome 里登录 ZipRecruiter。另外它会对自动化会话弹出 Cloudflare 人机验证（“Just a moment...”，HTTP 403），且不会自动通过；出现时爬虫会暂停，等你在调试 Chrome 里完成验证（最多 3 分钟）。  
+> **Indeed**：搜索列表无需登录；职位详情页现在会跳转到登录页，需先在调试 Chrome 里登录 Indeed 才能抓到完整 JD。未登录时只保留列表数据。  
+> **BOSS直聘、拉勾、猎聘、LinkedIn**：需在 Chrome 中提前完成登录。
 
 ---
 
@@ -293,6 +293,8 @@ The 51job API is protected by a dual-layer Alibaba Cloud WAF mechanism. To bypas
   The initial request returns a JS challenge. The Python script (`get_challenge.py`) automatically calculates the required `acw_sc__v2` cookie to retry the request.
 - **Layer 2 (NC Slider Challenge):**
   If Layer 1 triggers a slider verification, it returns a page containing `requestInfo.token` and `requestInfo.refer`. The `nc_env` Node.js scripts then simulate a browser environment to pass the slider, outputting `u_asession` and `u_asig` tokens to authorize the API access.
+
+> **2026-12 update:** 51job now answers the search API with a newer Aliyun JS challenge (`renderData` / `_waf_…`) instead of the NC slider, and the `nc_env` emulation cannot solve it. `api_scraper` detects this page and `main.py` switches to the DrissionPage scraper for the rest of the run. In a real Chrome the first `search-pc` response is the challenge and the JSON arrives in a later response, so the browser scraper skips non-JSON packets. Welfare tags now come from `jobWelfareCodeDataList` (the old `jobWelfare` field is gone).
 
 ### 2. Node.js Browser Environment Emulation (补环境) - Deep Dive
 To pass the NC Slider without a real browser, `src/job51/nc_env/js/env.js` implements a sophisticated environment emulation layer. This is not just a simple variable mock, but a recursive, proxy-based simulation designed to withstand deep detection.
@@ -358,17 +360,18 @@ Indeed 在 SSR HTML 中内嵌了一个大型 JavaScript 对象，包含当前页
          }
        };
 
-详情页 DOM
-  └─ <div id="jobDescriptionText">  ← 完整 JD（稳定选择器）
-     [data-testid="attribute_snippet_testid"]  ← 薪资 / 雇用类型
-     [data-testid="inlineHeader-companyName"]  ← 公司名
-     [data-testid="job-location"]              ← 工作地点
+详情页 DOM（2026-12 改版后）
+  └─ .simple-job-description-html             ← 完整 JD
+     [data-testid="vj-job-title"]              ← 职位名
+     [data-testid="company-info-metadata"]     ← 公司名 / 评分 / 工作地点
+     [data-testid="structured-job-summary"]    ← 薪资 / 雇用类型
+     （旧版 #jobDescriptionText 等选择器保留为备用）
 ```
 
 **采集流程：**
 1. 导航到搜索页后执行 `tab.run_js()` 读取 `window.mosaic.providerData` 提取职位列表
 2. JS 数据为空时（被反爬拦截 / 布局变更）降级为 DOM 解析 `[data-jk]` 属性收集 jobkey
-3. 逐条访问 `https://www.indeed.com/viewjob?jk=<jobkey>` 抓取完整 JD
+3. 逐条访问 `https://www.indeed.com/viewjob?jk=<jobkey>` 抓取完整 JD（需已登录 Indeed；未登录会跳到 `secure.indeed.com/auth`，此时停止抓详情、保留列表数据）
 4. 薪资复用 `parse_salary_en()` 解析 USD/月；`salary_currency` 固定为 `"USD"`
 5. 分页步长：`start=0, 10, 20 …`（每页 10 条）
 
@@ -393,7 +396,7 @@ ZipRecruiter 使用 Next.js SSR 渲染，职位数据**不通过独立 XHR API**
 ```
 
 **采集流程：**
-1. 网络监听拦截 SSR HTML（`tab.listen.start(targets=["jobs-search"])`），提取 JSON-LD ItemList
+1. 网络监听拦截 SSR HTML（`tab.listen.start(targets=["jobs-search"])`），提取 JSON-LD ItemList；若返回的是 Cloudflare 验证页，等待人工在调试 Chrome 里完成验证后再读取页面
 2. 逐条访问详情页，解析 `section`/`main` 元素，使用正则区分薪资/雇用类型/发布时间
 3. 薪资支持 `$NNK–$NNK/yr`、`$NN/hr`、`Up to $NNK a year` 等格式，统一转为 USD/月
 4. 结果写入 `data/raw/ziprecruiter_jobs.csv`，`salary_currency` 列固定为 `"USD"`
@@ -490,10 +493,11 @@ categories:
 | `route_walking(origin, dest)` | 步行路径 → 时长（分钟）|
 | `city_tier(location_str)` | 位置字符串 → 线级（1/2/3），优先查静态表，未命中时调用 API |
 
-**配置：** `config/amapkey.json` 中填入高德 Web 服务 API Key：
-```json
-{"key": "YOUR_AMAP_KEY"}
+**配置：** 在 `.env` 中填入高德 Web 服务 API Key（`.env` 已被 gitignore，不会提交）：
+```env
+AMAP_KEY=你的高德Key
 ```
+旧的 `config/amapkey.json`（`{"key": "..."}`）仍作为备用读取，但已移出 git 跟踪，避免真 Key 被提交到公开仓库。
 申请地址：[lbs.amap.com](https://lbs.amap.com/)，选择「Web 服务」类型的 Key。
 
 ### 通勤时间批量计算（`src/utils/commute.py`）
@@ -548,7 +552,7 @@ areaDistrict  commute_driving_min_Jin  commute_transit_min_Jin  commute_walking_
 ## 配置
 
 - `.env`：LLM provider 及 API Key（Chat Bot 必填，参见 `.env.example`）
-- `config/amapkey.json`：高德地图 Web 服务 API Key（城市线级解析备用方案）
+- `.env` 的 `AMAP_KEY`：高德地图 Web 服务 API Key（通勤计算、城市线级解析备用方案）
 - `config/job_categories.yaml`：岗位归一化词典（支持正则，修改后重启生效）
 - `src/job51/nc_env/data/`：51job WAF 绕过所需指纹/轨迹数据（遭遇持续 API 封锁时重新采集）
 

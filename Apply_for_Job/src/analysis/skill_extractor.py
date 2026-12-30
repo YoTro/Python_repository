@@ -21,13 +21,13 @@ from typing import Optional
 
 # Tier 3 — 核心 AI 技能（溢价最高）
 AI_TIER3 = [
-    # Chinese
-    "大模型", r"\bgpt[-\d]", r"gpt模型", "fine.?tun", "微调", "rag",
+    # Chinese（英文缩写用 \b，配合 re.ASCII 在中英文紧挨时也能匹配）
+    "大模型", r"\bgpt[-\d]", r"gpt模型", "fine.?tun", "微调",
     "prompt.*engineer", "提示词工程",
     "langchain", "llamaindex", "向量数据库",
     "stable.?diffusion", "comfyui",
     "机器学习", "deep.?learning", "pytorch", "tensorflow",
-    "nlp", "cv", "目标检测", "语义分割",
+    r"\bnlp\b", r"\bcv\b", "目标检测", "语义分割",
     # English
     r"\bllm\b", r"\brag\b", "fine.?tun",
     r"prompt.{0,4}engineer", "vector.{0,8}database", r"\bembedding\b",
@@ -41,7 +41,7 @@ AI_TIER3 = [
 # 注意：通用的"数据分析"、"报表"、"数据驱动"是运营基础技能，不计入 AI 技能
 AI_TIER2 = [
     # 编程语言（运营岗出现说明有技术门槛）
-    r"\bpython\b", r"\bsql\b", r"\br语言\b",
+    r"\bpython\b", r"\bsql\b", r"\br语言",
     # BI / 可视化工具（超出 Excel 的专业工具）
     "bi工具", r"power.?bi", "tableau", "metabase", "looker",
     # 流程自动化 / RPA（明确自动化工具）
@@ -99,16 +99,27 @@ ECOMMERCE_AI = [
 ]
 
 
-def _compile(patterns: list[str]) -> list[tuple[str, re.Pattern]]:
-    """Returns list of (label, compiled_pattern). Label is the raw pattern string."""
-    return [(p, re.compile(p, re.IGNORECASE)) for p in patterns]
+def _compile(patterns: list[str], whole_word: bool = False) -> list[tuple[str, re.Pattern]]:
+    """
+    Returns list of (label, compiled_pattern). Label is the raw pattern string.
+
+    re.ASCII makes \\b treat Chinese characters as non-word characters, so r"\\bpython\\b"
+    matches "熟悉Python和SQL" (in the default Unicode mode there is no boundary between
+    悉 and P). whole_word=True wraps each pattern in ASCII letter/digit guards, so
+    "rust" no longer matches "trust" and "java" no longer matches "javascript".
+    """
+    compiled = []
+    for p in patterns:
+        rx = rf"(?<![a-z0-9])(?:{p})(?![a-z0-9])" if whole_word else p
+        compiled.append((p, re.compile(rx, re.IGNORECASE | re.ASCII)))
+    return compiled
 
 
 _T3 = _compile(AI_TIER3)
 _T2 = _compile(AI_TIER2)
 _T1 = _compile(AI_TIER1)
 _EC = _compile(ECOMMERCE_AI)
-_TK = _compile(TECH_SKILLS)
+_TK = _compile(TECH_SKILLS, whole_word=True)
 
 
 def _clean_label(pattern: str) -> str:
