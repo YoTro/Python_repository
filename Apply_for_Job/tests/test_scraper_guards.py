@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from src.job51.common import is_waf_challenge, parse_search_body, search_items, welfare_text
 from src.job51.drission_scraper import JobSpider
 from src.indeed.scraper import _is_sign_in_page, _split_company_metadata
-from src.ziprecruiter.scraper import _is_sign_in_page as _zr_is_sign_in_page
+from src.ziprecruiter.scraper import _is_sign_in_page as _zr_is_sign_in_page, _parse_detail_text
+from src.zhipin.scraper import _apply_detail, _card_order, _zp_body
 from src.utils.bot_check import is_bot_check, wait_for_human_check
 from src.utils.proxy import proxies
 
@@ -130,6 +131,57 @@ class TestZipRecruiterSignIn(unittest.TestCase):
         tab = _FakeTab(["Amazon Operations Jobs, Employment | ZipRecruiter"],
                        url="https://www.ziprecruiter.com/jobs-search?search=amazon")
         self.assertFalse(_zr_is_sign_in_page(tab))
+
+
+class TestZipRecruiterDetail(unittest.TestCase):
+    TEXT = ("Amazon Connect Developer\n\nJacksonville, FL • Remote\n\nSmartIPlace\n • IT Services • \n"
+            "51 - 200 employees\nLearn more about SmartIPlace\n\n$57.75 - $79/hr\n\nContractor\n\n"
+            "Re-posted 16 days ago\n\nJob description\n\nWe are hiring.\n\n• Build things")
+
+    def test_current_layout(self):
+        d = _parse_detail_text(self.TEXT, title="Amazon Connect Developer", company="SmartIPlace")
+        self.assertEqual(d["company"], "SmartIPlace")
+        self.assertEqual(d["location"], "Jacksonville, FL, Remote")
+        self.assertTrue(d["is_remote"])
+        self.assertEqual(d["salary_raw"], "$57.75 - $79/hr")
+        self.assertEqual(d["employment_type"], "Contractor")
+        self.assertEqual(d["posted_time"], "Re-posted 16 days ago")
+        self.assertEqual(d["description"], "We are hiring.\n• Build things")
+
+    def test_title_and_company_from_text(self):
+        d = _parse_detail_text(self.TEXT)
+        self.assertEqual((d["title"], d["company"]), ("Amazon Connect Developer", "SmartIPlace"))
+
+    def test_empty(self):
+        self.assertEqual(_parse_detail_text("")["description"], "")
+
+
+def _packet(body):
+    return SimpleNamespace(response=SimpleNamespace(body=body))
+
+
+class TestZhipinDetail(unittest.TestCase):
+    def test_card_order_puts_active_card_last(self):
+        self.assertEqual(_card_order(4), [1, 2, 3, 0])
+        self.assertEqual(_card_order(1), [0])
+        self.assertEqual(_card_order(0), [])
+
+    def test_apply_detail_by_encrypt_id(self):
+        job_map = {"a": {"jobName": "运营"}}
+        body = {"zpData": {"jobInfo": {"encryptId": "a", "postDescription": "JD", "address": "深圳"},
+                           "brandComInfo": {"introduce": "公司简介"}}}
+        self.assertTrue(_apply_detail(_packet(body), job_map))
+        self.assertEqual(job_map["a"]["jobDescription"], "JD")
+        self.assertEqual(job_map["a"]["jobAddress"], "深圳")
+        self.assertEqual(job_map["a"]["brandIntroduce"], "公司简介")
+
+    def test_apply_detail_ignores_bad_packets(self):
+        job_map = {"a": {}}
+        self.assertFalse(_apply_detail(False, job_map))
+        self.assertFalse(_apply_detail(_packet("<html>verify</html>"), job_map))
+        self.assertFalse(_apply_detail(_packet({"zpData": {"jobInfo": {"encryptId": "zzz"}}}), job_map))
+        self.assertEqual(job_map, {"a": {}})
+        self.assertEqual(_zp_body(_packet("not json")), {})
 
 
 class TestProxy(unittest.TestCase):

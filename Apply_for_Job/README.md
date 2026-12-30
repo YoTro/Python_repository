@@ -42,7 +42,7 @@
 ├── .env                         # LLM API Key 及 provider 配置（gitignored）
 ├── .env.example                 # 配置模板
 ├── config/
-│   ├── applicants.yaml          # 通勤计算的求职者出发地址
+│   ├── applicants.example.yaml  # 通勤配置模板（复制为 applicants.yaml 后填写，后者已 gitignore）
 │   └── job_categories.yaml      # 岗位归一化词典（可自由扩展）
 ├── data/
 │   ├── raw/                     # 爬虫原始 CSV + Chat Bot 对话结果
@@ -386,18 +386,19 @@ ZipRecruiter 使用 Next.js SSR 渲染，职位数据**不通过独立 XHR API**
   └─ <script type="application/ld+json"> → ItemList → [{name, url}, ...]
        每条 url = /jobs/<company>/<slug>?lvk=...
 
-详情页 DOM
-  └─ <section> / <main>
-       Line 0 : Job title
-       Line 1 : Company
-       Line 2 : Location  (e.g. "Columbia, SC • Remote")
-       Line 3+: Salary / Employment type / Posted date（顺序可变，按 pattern 识别）
+详情页 DOM（2026-12 改版后）
+  └─ [data-testid="job-details-scroll-container"]
+       Line 0 : Job title（也读 [data-testid="serp-job-details-title"]）
+       Line 1 : Location  (e.g. "Jacksonville, FL • Remote")
+       Line 2 : Company（也读 [data-testid="employer-details-section"] 首行）
+       之后   : 公司信息 / Salary / Employment type / Posted date（按 pattern 识别）
        "Job description" 标记后为完整 JD 正文
+     （页面第一个 <section> 现在是 "Trending keywords" 侧栏，不能再按 section 取）
 ```
 
 **采集流程：**
 1. 网络监听拦截 SSR HTML（`tab.listen.start(targets=["jobs-search"])`），提取 JSON-LD ItemList；若返回的是 Cloudflare 验证页，等待人工在调试 Chrome 里完成验证后再读取页面
-2. 逐条访问详情页，解析 `section`/`main` 元素，使用正则区分薪资/雇用类型/发布时间
+2. 逐条访问详情页，解析 job-details 区块，使用正则区分薪资/雇用类型/发布时间；详情为空的字段不覆盖列表页数据
 3. 薪资支持 `$NNK–$NNK/yr`、`$NN/hr`、`Up to $NNK a year` 等格式，统一转为 USD/月
 4. 结果写入 `data/raw/ziprecruiter_jobs.csv`，`salary_currency` 列固定为 `"USD"`
 
@@ -520,7 +521,7 @@ AMAP_KEY=你的高德Key
 | 51job | `Location`（城市/区级）| 所在城市 |
 | ZipRecruiter / Indeed | 美国地址，高德不覆盖，标记 N/A | — |
 
-**配置求职者（`config/applicants.yaml`）：**
+**配置求职者（`config/applicants.yaml`）：** 先复制模板 `cp config/applicants.example.yaml config/applicants.yaml` 再填写。`applicants.yaml` 已被 gitignore，真实地址只保存在本地。
 
 ```yaml
 applicants:

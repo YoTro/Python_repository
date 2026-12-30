@@ -9,6 +9,35 @@ import random
 import time
 import json
 
+def _zp_body(packet) -> dict:
+    """Decoded JSON body of a Boss API packet, or {} when missing / not JSON."""
+    body = packet.response.body if (packet and packet.response) else None
+    return body if isinstance(body, dict) else {}
+
+
+def _apply_detail(packet, job_map: dict) -> bool:
+    """Copy description / address / company intro from a detail.json packet onto its job."""
+    detail = _zp_body(packet).get('zpData') or {}
+    job_info = detail.get('jobInfo') or {}
+    encrypt_id = job_info.get('encryptId')
+    if encrypt_id not in job_map:
+        return False
+    job = job_map[encrypt_id]
+    job['jobDescription'] = job_info.get('postDescription', '')
+    job['jobAddress'] = job_info.get('address', '')
+    job['brandIntroduce'] = (detail.get('brandComInfo') or {}).get('introduce', '')
+    return True
+
+
+def _card_order(count: int) -> list:
+    """
+    Click order for the job cards. The first card is already open when the page loads
+    (its detail.json fired before we started listening), and clicking an active card
+    sends no request, so it goes last, after another card has taken the focus.
+    """
+    return list(range(1, count)) + [0] if count > 1 else list(range(count))
+
+
 def scrape_zhipin(query: str, city_code: str, output_filename: str, max_pages: int = 20, proxy_url=None):
     """
     使用DrissionPage抓取Boss直聘职位信息
@@ -46,11 +75,10 @@ def scrape_zhipin(query: str, city_code: str, output_filename: str, max_pages: i
         initial_packet = tab.listen.wait(timeout=25)
 
         # -- 更健壮的检查 --
-        if not (initial_packet and initial_packet.response and initial_packet.response.body and 
-                initial_packet.response.body.get('zpData', {}).get('jobList')):
+        if not (_zp_body(initial_packet).get('zpData') or {}).get('jobList'):
             print("\n错误：获取第一页数据失败或登录状态异常。")
-            if initial_packet and initial_packet.response and initial_packet.response.body:
-                 print(f"API消息: {initial_packet.response.body.get('message')}")
+            if _zp_body(initial_packet):
+                print(f"API消息: {_zp_body(initial_packet).get('message')}")
             try:
                 tab.save('get_first_page_failed.png')
                 print("已保存截图 `get_first_page_failed.png` 供分析。")
@@ -71,8 +99,8 @@ def scrape_zhipin(query: str, city_code: str, output_filename: str, max_pages: i
             tab.scroll.to_bottom()
             sleep(random.uniform(2, 4))
             packet = tab.listen.wait(timeout=25)
-            if packet and packet.response.body.get('zpData', {}).get('jobList'):
-                data = packet.response.body
+            if (_zp_body(packet).get('zpData') or {}).get('jobList'):
+                data = _zp_body(packet)
                 job_list.extend(data['zpData']['jobList'])
                 if not data['zpData'].get('hasMore', True):
                     print(f"\n第 {i} 次加载后，API响应表明没有更多职位了，抓取结束。")
@@ -88,29 +116,32 @@ def scrape_zhipin(query: str, city_code: str, output_filename: str, max_pages: i
 
         # ----------------- 监听 detail.json -----------------
         tab.listen.start('wapi/zpgeek/job/detail.json')
-        cards = tab.eles('.job-card-wrap')
-        print(f"检测到 {len(cards)} 张职位卡片")
+        card_count = len(tab.eles('.job-card-wrap'))
+        print(f"检测到 {card_count} 张职位卡片")
 
-        for card in tqdm(cards, desc="获取岗位职责"):
-            try:
-                card.click()  # 触发 detail.json 请求
-                packet = tab.listen.wait(timeout=10)
-                if not (packet and packet.response and packet.response.body and packet.response.body.get('zpData')):
-                    continue
-
-                detail = packet.response.body['zpData']
-                job_info = detail.get('jobInfo', {})
-                brand_info = detail.get('brandComInfo', {})
-                encrypt_id = job_info.get('encryptId')
-                if encrypt_id not in job_map:
-                    continue
-                job_map[encrypt_id]['jobDescription'] = job_info.get('postDescription', '')
-                job_map[encrypt_id]['jobAddress'] = job_info.get('address', '')
-                job_map[encrypt_id]['brandIntroduce'] = brand_info.get('introduce', '')
-            except Exception as e:
-                print(f"抓取异常: {e}")
-
+        for idx in tqdm(_card_order(card_count), desc="获取岗位职责"):
+            for attempt in range(2):
+                try:
+                    # 每次重新取卡片：浏览过程中列表会局部刷新，旧的元素对象会失效
+                    cards = tab.eles('.job-card-wrap')
+                    if idx >= len(cards):
+                        break
+                    cards[idx].click()  # 触发 detail.json 请求
+                    # 包按 encryptId 对应到职位，上一张卡片晚到的包在这里也会被补上
+                    _apply_detail(tab.listen.wait(timeout=10), job_map)
+                    break
+                except Exception as e:
+                    if attempt == 1:
+                        print(f"抓取异常（卡片 {idx + 1}）: {e}")
+                    sleep(1)
             sleep(random.uniform(0.8, 2.5))
+
+        # 收尾：处理最后几张卡片晚到的 detail.json
+        while True:
+            packet = tab.listen.wait(timeout=3)
+            if not packet:
+                break
+            _apply_detail(packet, job_map)
 
         tab.listen.stop()
         

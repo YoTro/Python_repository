@@ -6,15 +6,14 @@ Actual page architecture (discovered via live testing):
     Job data is NOT in a separate XHR JSON API.
     Job URLs are embedded in a JSON-LD <script type="application/ld+json">
     ItemList block inside the SSR HTML.
-  - Each detail page (/jobs/<company>/<slug>?lvk=...) renders the full
-    job in a <section> / <main> element with the structure:
-      Title\nCompany\nLocation\nEmployment type\nPosted date\nJob description\n<full JD>
-    Salary (when present) appears as a span matching "$NNK - $NNK/yr" or "$NN/hr".
+  - Each detail page (/jobs/<company>/<slug>?lvk=...) renders the job in
+    [data-testid="job-details-scroll-container"] with the structure:
+      Title\nLocation\nCompany\n…\n[Salary]\n[Employment type]\n[Posted]\nJob description\n<full JD>
 
 Scrape strategy:
   1. Intercept the SSR HTML response of the search page.
   2. Extract job list from JSON-LD ItemList → (name, url) pairs.
-  3. For each job URL, navigate the browser and parse the <section> DOM.
+  3. For each job URL, navigate the browser and parse the job-details block.
   4. Save to CSV.
 
 Login: job search now requires a signed-in session (as of 2026-12, /jobs-search
@@ -150,20 +149,78 @@ def _fetch_search_page_html(tab, url: str, timeout: int = 25) -> str:
 # Step 2 — Extract full job detail from detail page DOM
 # ══════════════════════════════════════════════════════════════════════
 
+_SALARY_RE = re.compile(
+    r'\$[\d,]+(?:\.\d+)?[Kk]?(?:\s*[-–]\s*\$[\d,]+(?:\.\d+)?[Kk]?)?'
+    r'(?:\s*/\s*(?:hr|yr|hour|year|an hour|a year))?',
+    re.IGNORECASE,
+)
+_EMPLOYMENT_TYPES = {
+    "full-time", "part-time", "contract", "contractor",
+    "temporary", "internship", "per diem", "other",
+}
+_POSTED_RE = re.compile(r'posted|just posted|\d+\s*(day|hour|week|month)s?\s+ago', re.IGNORECASE)
+
+
+def _parse_detail_text(text: str, title: str = "", company: str = "") -> dict:
+    """
+    Parse the text of the job-details block. Current layout (2026-12), one item per line:
+
+      Title
+      Location            e.g. "Jacksonville, FL • Remote"
+      Company             followed by company facts ("• IT Services •", "51 - 200 employees", ...)
+      [Salary]            e.g. "$50 - $55/hr", "$74K - $84K/yr"
+      [Employment type]   e.g. "Contractor"
+      [Posted]            e.g. "Re-posted 16 days ago"
+      Job description
+      <full JD>
+
+    `title` / `company` come from their own elements when available and win over the text.
+    """
+    lines = [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
+    try:
+        jd_idx = next(i for i, ln in enumerate(lines) if ln.lower() == "job description")
+    except StopIteration:
+        jd_idx = len(lines)
+    header, body = lines[:jd_idx], lines[jd_idx + 1:]
+
+    title = title or (header[0] if header else "")
+    loc_raw = header[1] if len(header) > 1 else ""
+    if company and loc_raw == company:  # no location line
+        loc_raw = ""
+    company = company or (header[2] if len(header) > 2 else "")
+
+    salary_raw = employment_type = posted_time = ""
+    for ln in header[2:]:
+        if not salary_raw and _SALARY_RE.search(ln):
+            salary_raw = ln
+        elif not employment_type and ln.lower() in _EMPLOYMENT_TYPES:
+            employment_type = ln
+        elif not posted_time and _POSTED_RE.search(ln):
+            posted_time = ln
+
+    return {
+        "title":           title,
+        "company":         company,
+        "location":        loc_raw.replace(" •", ",").strip(),
+        "salary_raw":      salary_raw,
+        "description":     "\n".join(body),
+        "employment_type": employment_type,
+        "is_remote":       "remote" in loc_raw.lower(),
+        "posted_time":     posted_time,
+    }
+
+
 def _parse_detail_page(tab, url: str) -> dict:
     """
-    Navigate to a job detail URL and parse the <section>/<main> DOM element.
+    Navigate to a job URL and parse the job-details block.
 
-    Detail page text structure (newline-separated):
-      Line 0 : Job title
-      Line 1 : Company name
-      Line 2 : Location  (e.g. "Columbia, SC • Remote")
-      Line 3 : Employment type  (e.g. "Full-time")
-      Line 4 : Posted date  (e.g. "Posted 27 days ago")
-      Line 5 : "Job description"  (literal header)
-      Line 6+: Full JD text
-
-    Salary (optional) appears as a separate span: "$74K - $84K/yr" or "$25/hr".
+    Selectors of the current layout (verified 2026-12 on live, signed-in pages):
+      [data-testid="job-details-scroll-container"]  ← whole detail block (see _parse_detail_text)
+      [data-testid="serp-job-details-title"]        ← title
+      [data-testid="employer-details-section"]      ← company name on its first line
+    The first <section> on the page is now a "Trending keywords" sidebar, so the old
+    section/main heuristic is not used. Returns empty fields when the block is missing,
+    and the caller keeps the search-page values.
     """
     tab.get(url)
     time.sleep(random.uniform(2.0, 3.5))
@@ -172,81 +229,24 @@ def _parse_detail_page(tab, url: str) -> dict:
     if _is_sign_in_page(tab):
         raise LoginRequired("ZipRecruiter redirected the job page to its login page")
 
-    # Try section first, then main
-    container = None
-    for sel in ("css:section", "css:main"):
+    def _text(sel: str, timeout: float) -> str:
         try:
-            el = tab.ele(sel, timeout=5)
-            if el and el.text and len(el.text) > 50:
-                container = el
-                break
+            el = tab.ele(sel, timeout=timeout)
+            return (el.text or "").strip() if el else ""
         except Exception:
-            pass
+            return ""
 
-    title = company = location = employment_type = posted_time = description = ""
-    salary_raw = ""
-    is_remote = False
-    final_url = tab.url  # may have redirected
+    block = _text('css:[data-testid="job-details-scroll-container"]', 8)
+    if not block:
+        logger.debug("No job-details block on %s", tab.url)
+        return {}
+    title = _text('css:[data-testid="serp-job-details-title"]', 1)
+    employer = _text('css:[data-testid="employer-details-section"]', 1)
+    company = employer.split("\n")[0].strip() if employer else ""
 
-    _SALARY_RE = re.compile(
-        r'\$[\d,]+[Kk]?(?:\s*[-–]\s*\$[\d,]+[Kk]?)?'
-        r'(?:\s*/\s*(?:hr|yr|hour|year|an hour|a year))?',
-        re.IGNORECASE,
-    )
-    _EMPLOYMENT_TYPES = {
-        "full-time", "part-time", "contract", "contractor",
-        "temporary", "internship", "per diem", "other",
-    }
-    _POSTED_RE = re.compile(r'posted|just posted|\d+\s*(day|hour|week|month)', re.IGNORECASE)
-
-    if container:
-        lines = [l.strip() for l in container.text.split("\n") if l.strip()]
-        skip = {"job description", "apply now", "similar jobs", "report this job",
-                "share this job", "save job", "view job details"}
-        content_lines = [l for l in lines if l.lower() not in skip]
-
-        # Fixed fields (positions 0-2 are always title / company / location)
-        if len(content_lines) >= 1:
-            title = content_lines[0]
-        if len(content_lines) >= 2:
-            company = content_lines[1]
-        if len(content_lines) >= 3:
-            loc_raw = content_lines[2]
-            if "remote" in loc_raw.lower():
-                is_remote = True
-            location = loc_raw.replace(" •", ",").strip()
-
-        # Variable fields (lines 3+): salary may or may not be present
-        for line in content_lines[3:]:
-            ll = line.lower().strip()
-            if _SALARY_RE.search(line) and not salary_raw:
-                salary_raw = line.strip()
-            elif ll in _EMPLOYMENT_TYPES and not employment_type:
-                employment_type = line.strip()
-            elif _POSTED_RE.search(line) and not posted_time:
-                posted_time = line.strip()
-
-        # Full description starts after "Job description" marker
-        try:
-            jd_idx = next(
-                i for i, l in enumerate(lines)
-                if l.lower() == "job description"
-            )
-            description = "\n".join(lines[jd_idx + 1:])
-        except StopIteration:
-            description = "\n".join(content_lines[5:]) if len(content_lines) > 5 else ""
-
-    return {
-        "title":           title,
-        "company":         company,
-        "location":        location,
-        "salary_raw":      salary_raw,
-        "description":     description,
-        "employment_type": employment_type,
-        "is_remote":       is_remote,
-        "posted_time":     posted_time,
-        "url":             final_url,
-    }
+    detail = _parse_detail_text(block, title=title, company=company)
+    detail["url"] = tab.url  # may have redirected
+    return detail
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -334,8 +334,8 @@ def scrape_ziprecruiter(
                     continue
                 try:
                     detail = _parse_detail_page(tab, job["url"])
-                    # Merge detail into job dict (detail wins on all fields)
-                    job.update(detail)
+                    # Detail wins, but empty values never overwrite search-page data.
+                    job.update({k: v for k, v in detail.items() if v not in ("", None)})
                 except BotCheckBlocked:
                     print("\n[ZipRecruiter] Bot check not completed — skipping the remaining detail pages.")
                     break

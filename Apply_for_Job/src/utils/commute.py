@@ -46,7 +46,10 @@ def load_applicants() -> list[dict]:
     list of dict, each with keys: name, address, city, modes
     """
     if not _APPLICANTS_FILE.exists():
-        logger.warning("applicants.yaml not found at %s — commute enrichment skipped", _APPLICANTS_FILE)
+        logger.warning(
+            "applicants.yaml not found at %s — commute enrichment skipped "
+            "(copy config/applicants.example.yaml to config/applicants.yaml)", _APPLICANTS_FILE
+        )
         return []
     try:
         import yaml
